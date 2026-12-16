@@ -1,78 +1,80 @@
 # Antigravity Desktop Control (Computer Use v2.1.0)
 
-适用于 **Windows 10 / 11** 与新版 **Antigravity**（MCP `2025-03-26`）的本地桌面控制插件，提供「**观察（截屏 / UIA 控件树）→ 聚焦与排版 → 虚拟键盘与鼠标操作 → 自动验证**」的 Computer Use 能力。
+A self-contained **Computer Use** plugin for **Windows 10 / 11** and **Antigravity** (MCP `2025-03-26`), enabling a complete **Observe (Screenshots / UIA Tree) -> Focus & Layout -> Virtual Keyboard & Mouse -> Auto-Verify** desktop automation workflow.
 
-> **Zero external dependencies**: Uses Node.js (built-in ESM) + Windows PowerShell 5.1 (`-STA`) + Win32 / Windows UI Automation (`SendInput`, `MapVirtualKeyW`, `VkKeyScanW`, `SetCursorPos`, `EnumWindows`, `MoveWindow`, `System.Drawing`, `UIAutomationClient`). No Python or third-party npm packages required.
+> **Zero external dependencies**: Powered by Node.js (built-in ESM), Windows PowerShell 5.1 (`-STA`), and standard Windows user-space APIs (`SendInput`, `MapVirtualKeyW`, `VkKeyScanW`, `SetCursorPos`, `EnumWindows`, `MoveWindow`, `System.Drawing`, `UIAutomationClient`). No Python or third-party npm packages required.
 
 ---
 
-## 快速安装 / Quick Start
+## Quick Start
 
-### 环境要求 / Requirements
-- Windows 10 或 Windows 11
-- Node.js 18+（`node` 命令已加入系统 `PATH`）
-- Windows PowerShell 5.1（系统自带）
+### Requirements
+- Windows 10 or Windows 11
+- Node.js 18+ (`node` available in `PATH`)
+- Windows PowerShell 5.1 (built into Windows)
 
-### 安装步骤 / Installation
-1. 下载本仓库最新 Release 中的 `desktop-control-v2.1.0.zip`（或直接克隆本仓库）。
-2. 将压缩包内容解压（或克隆）到 Antigravity 全局插件目录：
+### Installation
+1. Download `desktop-control-v2.1.0.zip` from the [latest Release](https://github.com/nan1991art/antigravity-desktop-control/releases/latest) (or clone this repository).
+2. Extract (or clone) the plugin files into your global Antigravity plugins directory:
    ```text
    %USERPROFILE%\.gemini\config\plugins\desktop-control\
    ```
-   确认目录内直接包含 `plugin.json`、`mcp_config.json`、`server/`、`skills/`、`rules/`、`assets/`。
-3. 重启或开启一轮新的 Antigravity 对话即可自动发现并启用；也可以在 Antigravity 插件管理页检查 **Desktop Control (Computer Use)** 状态。
-
-*(English Quick Start: Extract `desktop-control-v2.1.0.zip` or clone this repo into `%USERPROFILE%\.gemini\config\plugins\desktop-control\`, ensure `node` is in `PATH`, and start a new Antigravity turn.)*
+   Ensure the directory directly contains `plugin.json`, `mcp_config.json`, `server/`, `skills/`, `rules/`, and `assets/`.
+3. Start a new Antigravity conversation (or toggle the plugin on the Customizations page) to load the MCP server, skill, and safety rules automatically.
 
 ---
 
-## 核心特性（v2.1.0）
+## Key Features (v2.1.0)
 
-- **虚拟键盘输入控制**：
-  - `inputMode`: 支持 `"auto"`（默认，VK+扫描码）、`"scancode"`（通过 `MapVirtualKeyW` 发送纯硬件扫描码 `KEYEVENTF_SCANCODE`，适合对扫描码敏感或键盘驱动型软件）和 `"vk"`。
-  - `desktop_key_state` & `desktop_key_release_all`：支持跨步骤按住（`down`）与释放（`up`）按键，触发急停或服务退出时自动释放所有残留按住键，防止卡键。
-  - `desktop_key_sequence`：单次调用按时序编排按键点击、长按、释放、文本输入与等待。
-  - `desktop_type_text`：支持 `"unicode"`（中英文不受输入法干扰）与 `"keystrokes"`（通过 `VkKeyScanW` 逐键模拟）双模式。
-  - 完整键位覆盖：主键区、`F1`–`F24`、方向/导航键、小键盘（`num0`–`num9`、`numenter`、`num+`/`-`/`*`/`/`）与多媒体/浏览器键。
-- **Windows UI Automation 控件树识别（`desktop_ui_tree`）**：直接读取按钮、输入框、菜单项等控件结构、边界框与点击中心点 `center`（自动跳过 `IsPassword` 密码框）。
-- **4 种坐标模式（`coordSpace`）**：`"screen"`（物理虚拟屏幕像素）、`"last_screenshot"`（最近一次截屏缩放图坐标自动换算）、`"normalized"`（`0..1000` 归一化坐标，可配 `grid: true` 网格截屏）和 `"window"`（相对目标窗口左上角）。
-- **批量编排与自动截屏验证（`desktop_batch` & `screenshotAfterMs`）**：一次调用串行执行多步窗口、键鼠、剪贴板与等待操作，并自动返回验证截图。
-- **灵活窗口排版（`desktop_manage_window`）与应用启动（`desktop_launch_app`）**：支持左/右半屏、四角贴靠、居中、自定义移动缩放、最小化/最大化/温和关闭，以及启动应用并等待目标窗口就绪。
+- **Virtual Keyboard Input Control**:
+  - `inputMode`: Supports `"auto"` (default, virtual-key + scan code), `"scancode"` (hardware scan codes via `MapVirtualKeyW` + `KEYEVENTF_SCANCODE` for scan-code-sensitive or keyboard-driven software), and `"vk"` (virtual-key code only).
+  - `desktop_key_state` & `desktop_key_release_all`: Hold (`down`) and release (`up`) keys across multiple steps with automatic stuck-key protection (all held keys are released automatically on fail-safe trigger or worker exit).
+  - `desktop_key_sequence`: Execute timed multi-step keyboard workflows (`press`, `text`, `down`, `up`, `waitMs`) in a single call with automatic release on completion or error.
+  - `desktop_type_text`: Supports both `"unicode"` (works across languages regardless of IME state) and `"keystrokes"` (per-character `VkKeyScanW` keystrokes with modifiers for apps that ignore Unicode input).
+  - Full key coverage: standard keys, `F1`-`F24`, navigation keys, numpad (`num0`-`num9`, `numenter`, `num+`, `num-`, `num*`, `num/`, `num.`), and media/browser keys.
+- **Windows UI Automation Inspection (`desktop_ui_tree`)**: Enumerate visible controls with `name`, `controlType`, `automationId`, `rect`, clickable `center` coordinates, and non-password `value` (automatically skips `IsPassword` fields).
+- **4 Coordinate Modes (`coordSpace`)**:
+  - `"screen"` (default): Physical virtual-screen pixels.
+  - `"last_screenshot"`: Pixel coordinates read directly from the latest `desktop_screenshot` image (auto-mapped via `captureRect` and `scaleX`/`scaleY`).
+  - `"normalized"`: `0..1000` normalized coordinates (pairs well with `grid: true` 10x10 grid screenshots).
+  - `"window"`: Coordinates relative to a target window's top-left corner.
+- **Batch Execution & Auto-Verification (`desktop_batch` & `screenshotAfterMs`)**: Chain multiple window, mouse, keyboard, clipboard, and wait actions in one call with `captureAfter: true`, or attach `screenshotAfterMs` to single interactive calls.
+- **Flexible Window Management (`desktop_manage_window`) & App Launching (`desktop_launch_app`)**: Focus/restore, minimize, maximize, polite close (`WM_CLOSE`), move/resize, monitor snapping (`left`, `right`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, `full`), and launch apps while waiting for their window to appear.
 
 ---
 
-## 工具清单（20 个）
+## Tool Reference (20 Tools)
 
-| 类别 | 工具名 | 用途 |
+| Category | Tool | Description |
 | :--- | :--- | :--- |
-| **感知与调试** | `desktop_screen_info` | 获取虚拟桌面尺寸、带索引的显示器列表、光标位置与前台窗口 |
-| | `desktop_screenshot` | 支持全屏、指定窗口、指定显示器或自定义区域截屏；可选光标准星、10×10 归一化网格（`grid`）及落盘保存（`savePath`） |
-| | `desktop_list_windows` | 列出可见顶层窗口（`hwnd`、标题、进程、位置、`isMinimized`/`isMaximized`/`isForeground`） |
-| | `desktop_ui_tree` | 基于 Windows UIA 枚举窗口控件树、边界框、点击中心点与非密码文本值 |
-| **窗口与应用** | `desktop_focus_window` | 恢复并置顶指定窗口（可选 `screenshotAfterMs`） |
-| | `desktop_manage_window` | 聚焦/还原、最小化、最大化、关闭、移动缩放或分屏贴靠（`left`/`right`/`top_left`/`center`/`full` 等） |
-| | `desktop_launch_app` | 通过 ShellExecute 启动应用、文件或 URI，并可等待目标窗口出现 |
-| **鼠标操作** | `desktop_mouse_move` | 瞬时或平滑移动鼠标（支持 4 种 `coordSpace`） |
-| | `desktop_mouse_click` | 左/右/中键单双三击，支持 `modifiers` 修饰键与 `screenshotAfterMs` |
-| | `desktop_mouse_drag` | 拖拽操作，支持 `modifiers` 修饰键与 `screenshotAfterMs` |
-| | `desktop_mouse_scroll` | 垂直或水平（`direction: "horizontal"`）滚轮滚动 |
-| **虚拟键盘与剪贴板** | `desktop_key_press` | 组合键与单键输入，支持 `repeat`、`holdMs` 与 `inputMode`（`auto`/`scancode`/`vk`） |
-| | `desktop_key_state` | 持续按住（`down`）或释放（`up`）一个或多个虚拟按键 |
-| | `desktop_key_release_all` | 立即释放所有处于按住状态的虚拟按键（防卡键安全工具） |
-| | `desktop_key_sequence` | 按时序连续执行按键、按住、释放、文本输入与等待，结束自动释放残留按住键 |
-| | `desktop_type_text` | 支持 `unicode` 与 `keystrokes` 两种输入模式及 `clearFirst` |
-| | `desktop_clipboard_get` | 读取 Windows 剪贴板文本（含 Win32 回退） |
-| | `desktop_clipboard_set` | 写入或清空 Windows 剪贴板文本 |
-| **编排与等待** | `desktop_batch` | 批量执行多步桌面动作并可选 `captureAfter` 自动截屏验证 |
-| | `desktop_wait` | 等待指定毫秒数（0–30000 ms） |
+| **Perception** | `desktop_screen_info` | Get virtual screen bounds, indexed monitors, cursor coordinates, and active foreground window |
+| | `desktop_screenshot` | Capture full virtual screen, monitor, specific window, or region; optional cursor marker, `0..1000` grid overlay (`grid`), and disk save (`savePath`) |
+| | `desktop_list_windows` | List visible top-level windows (`hwnd`, `title`, `processName`, `pid`, `rect`, `isMinimized`, `isMaximized`, `isForeground`) |
+| | `desktop_ui_tree` | Inspect Windows UI Automation control tree with bounding rects, center coordinates, and non-password values |
+| **Windows & Apps** | `desktop_focus_window` | Restore and bring a target window to the foreground (optional `screenshotAfterMs`) |
+| | `desktop_manage_window` | Focus/restore, minimize, maximize, close, move/resize, or snap windows to monitor halves/quadrants/center |
+| | `desktop_launch_app` | Launch an application, file, or URI via ShellExecute and optionally wait for its window |
+| **Mouse** | `desktop_mouse_move` | Move cursor immediately or smoothly (supports all 4 `coordSpace` modes) |
+| | `desktop_mouse_click` | Left/right/middle single, double, or triple click with optional `modifiers` and `screenshotAfterMs` |
+| | `desktop_mouse_drag` | Drag from start to end coordinates with optional `modifiers` and `screenshotAfterMs` |
+| | `desktop_mouse_scroll` | Vertical or horizontal (`direction: "horizontal"`) mouse wheel scrolling |
+| **Virtual Keyboard & Clipboard** | `desktop_key_press` | Press keys or combos with `repeat`, `holdMs`, and `inputMode` (`auto` / `scancode` / `vk`) |
+| | `desktop_key_state` | Press and hold (`down`) or release (`up`) one or more virtual keys |
+| | `desktop_key_release_all` | Immediately release all currently held virtual keys |
+| | `desktop_key_sequence` | Run a timed sequence of key presses, holds, releases, typing, and waits with auto-release |
+| | `desktop_type_text` | Type text in `unicode` or `keystrokes` mode with optional `clearFirst` and `pressEnter` |
+| | `desktop_clipboard_get` | Read plain text from the Windows clipboard (with Win32 fallback) |
+| | `desktop_clipboard_set` | Write or clear plain text in the Windows clipboard |
+| **Orchestration** | `desktop_batch` | Execute multiple desktop actions in one call with optional `captureAfter` verification screenshot |
+| | `desktop_wait` | Pause execution for `0`-`30000` ms |
 
 ---
 
-## 安全边界与紧急停止（Fail-Safe）
+## Safety Boundaries & Fail-Safe
 
-- **左上角急停**：手动将鼠标移至屏幕**左上角 `(0, 0)`**（`x <= 1 && y <= 1`）时，所有单步与批量键鼠操作会立即中止并自动释放已按住的虚拟按键。
-- **权限限制（Windows UIPI）**：本插件仅使用标准 Windows 用户态 API（非内核驱动）；受 Windows UIPI 隔离限制，无法操作以管理员（UAC 提权）身份运行的窗口（除非 Antigravity 本身以管理员权限运行）。
-- **合规边界**：严禁用于绕过人机验证（CAPTCHA）、访问控制或游戏反作弊保护；破坏性或敏感操作前需由用户明确确认。
+- **Top-Left Corner Fail-Safe**: Moving the mouse cursor to `(0, 0)` (`x <= 1 && y <= 1`) immediately aborts automated mouse/keyboard actions and releases all held virtual keys.
+- **Windows UIPI / UAC Limitation**: Uses standard Windows user-space OS APIs only (no kernel drivers). Non-elevated sessions cannot inject input into elevated Administrator or UAC prompt windows.
+- **Compliance**: Never use this plugin to bypass CAPTCHAs, anti-bot checks, access controls, or game anti-cheat protections. Always confirm before destructive, financial, security, or external-communication actions.
 
 ## License
 
