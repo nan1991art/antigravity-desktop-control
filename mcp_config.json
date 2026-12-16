@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "desktop-control-mcp": {
+      "command": "node",
+      "args": [
+        "server/index.mjs"
+      ]
+    }
+  }
+}

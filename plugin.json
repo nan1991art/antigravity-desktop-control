@@ -1,0 +1,12 @@
+{
+  "name": "desktop-control",
+  "displayName": "Desktop Control (Computer Use)",
+  "description": "Computer Use v2.1 plugin for local Windows desktop: virtual keyboard control (hardware scan-code mode, key hold/release, timed sequences, keystroke typing), screenshots with optional grid/window targeting, UI Automation tree inspection, window layout management, batch action sequences, mouse/clipboard control, and app launching.",
+  "version": "2.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "截取当前屏幕并检查前台窗口的可点击控件",
+    "把当前窗口贴靠到屏幕左半边，再打开记事本放到右半边",
+    "帮我在记事本里批量输入一份今日待办清单并截图确认"
+  ]
+}

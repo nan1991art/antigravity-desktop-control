@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="28" y1="28" x2="100" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded badge within ~10% margin (14..114) -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#bg)" stroke="#60A5FA" stroke-width="3"/>
+  <!-- Monitor frame -->
+  <rect x="28" y="30" width="72" height="48" rx="7" fill="#0B1220" stroke="url(#accent)" stroke-width="4"/>
+  <!-- Subtle grid / UI lines inside monitor -->
+  <line x1="36" y1="42" x2="62" y2="42" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" opacity="0.85"/>
+  <line x1="36" y1="52" x2="54" y2="52" stroke="#94A3B8" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+  <!-- Monitor stand -->
+  <line x1="64" y1="78" x2="64" y2="90" stroke="url(#accent)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="48" y1="92" x2="80" y2="92" stroke="url(#accent)" stroke-width="4" stroke-linecap="round"/>
+  <!-- High-contrast cursor pointer -->
+  <path d="M72 48 L72 86 L82 77 L90 94 L97 90 L89 73 L101 73 Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="3" stroke-linejoin="round"/>
+</svg>
