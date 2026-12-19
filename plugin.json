@@ -1,12 +1,14 @@
 {
   "name": "desktop-control",
   "displayName": "Desktop Control (Computer Use)",
-  "description": "Computer Use v2.1 plugin for local Windows desktop: virtual keyboard control (hardware scan-code mode, key hold/release, timed sequences, keystroke typing), screenshots with optional grid/window targeting, UI Automation tree inspection, window layout management, batch action sequences, mouse/clipboard control, and app launching.",
-  "version": "2.1.0",
+  "description": "Computer Use v2.2.0 plugin for local Windows desktop with zero external dependencies: observe-locate-act-verify closed loop, three-way element location fusion (UIA, Windows WinRT OCR, and visual hint), per-monitor DPI awareness, emergency-stop and human-takeover guard (Ctrl+Alt+Esc, top-left corner, physical input hooks), virtual keyboard control, screenshots with grid/window targeting, window layout management, batch actions, mouse/clipboard control, and app launching.",
+  "version": "2.2.0",
   "logo": "assets/logo.svg",
+  "homepage": "https://github.com/nan1991art/antigravity-desktop-control",
+  "repository": "https://github.com/nan1991art/antigravity-desktop-control",
   "suggestedPrompts": [
-    "截取当前屏幕并检查前台窗口的可点击控件",
-    "把当前窗口贴靠到屏幕左半边，再打开记事本放到右半边",
-    "帮我在记事本里批量输入一份今日待办清单并截图确认"
+    "Capture the current screen and inspect clickable controls in the foreground window",
+    "Locate the Save button using UIA and OCR cross-checking, then click and verify the result",
+    "Snap the current window to the left half of the screen and launch Notepad on the right half"
   ]
 }
