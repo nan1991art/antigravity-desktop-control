@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 # Force UTF-8 without BOM for stdio to prevent encoding issues on non-English Windows locales
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -67,6 +67,72 @@ public static class DesktopWin32
     private const uint WM_CLOSE = 0x0010;
     private const int DWMWA_CLOAKED = 14;
     private const uint CF_UNICODETEXT = 13;
+
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_QUIT = 0x0012;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_MOUSEMOVE = 0x0200;
+    private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_RBUTTONDOWN = 0x0204;
+    private const int WM_MBUTTONDOWN = 0x0207;
+    private const int WM_MOUSEWHEEL = 0x020A;
+    private const int WM_MOUSEHWHEEL = 0x020E;
+    private const uint LLKHF_INJECTED = 0x0010;
+    private const uint LLMHF_INJECTED = 0x0001;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const int MDT_EFFECTIVE_DPI = 0;
+
+    private static readonly IntPtr AGENT_INPUT_MARKER = new IntPtr(0x41475933);
+
+    private static readonly object GuardLock = new object();
+    private static bool GuardPaused = false;
+    private static string GuardPauseReason = string.Empty;
+    private static string GuardPauseDetail = string.Empty;
+    private static string GuardPausedAtUtc = string.Empty;
+    private static int GuardPauseCount = 0;
+    private static int GuardCancelCount = 0;
+    private static string GuardLastCancelReason = string.Empty;
+    private static bool GuardArmed = false;
+    private static int GuardActiveActionDepth = 0;
+    private static bool GuardDetectHumanTakeover = true;
+    private static int GuardMouseMoveThresholdPx = 20;
+    private static string GuardEmergencyHotkey = "ctrl+alt+esc";
+    private static string GuardLastHumanInputKind = string.Empty;
+    private static string GuardLastHumanInputUtc = string.Empty;
+    private static int LastAgentCursorX = -99999;
+    private static int LastAgentCursorY = -99999;
+    private static int LastAgentMoveTick = 0;
+    private static int BaselineCursorX = -99999;
+    private static int BaselineCursorY = -99999;
+
+    private static Thread GuardThread = null;
+    private static uint GuardThreadId = 0;
+    private static IntPtr KbHookHandle = IntPtr.Zero;
+    private static IntPtr MouseHookHandle = IntPtr.Zero;
+    private static LowLevelProc KbHookDelegate = null;
+    private static LowLevelProc MouseHookDelegate = null;
+    private static bool KbHookActive = false;
+    private static bool MouseHookActive = false;
+    private static int ReleaseKeysInFlight = 0;
+
+    private class DiffSnapshotEntry
+    {
+        public string Slot;
+        public byte[] Rgb;
+        public int Width;
+        public int Height;
+        public int CaptureX;
+        public int CaptureY;
+        public int CaptureWidth;
+        public int CaptureHeight;
+        public long WindowHwnd;
+        public string CapturedAtUtc;
+    }
+
+    private static readonly object DiffLock = new object();
+    private static readonly Dictionary<string, DiffSnapshotEntry> DiffSnapshots = new Dictionary<string, DiffSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
 
     private static readonly object CaptureLock = new object();
     private static bool HasLastCapture = false;
@@ -175,6 +241,38 @@ public static class DesktopWin32
     }
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    private delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode;
+        public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINMSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -269,8 +367,645 @@ public static class DesktopWin32
     [DllImport("kernel32.dll")]
     private static extern bool GlobalUnlock(IntPtr hMem);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessage(out WINMSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref WINMSG lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessage(ref WINMSG lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("Shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    private static void QueueReleaseHeldKeysAsync()
+    {
+        if (Interlocked.CompareExchange(ref ReleaseKeysInFlight, 1, 0) == 0)
+        {
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                try
+                {
+                    ReleaseAllHeldKeys();
+                }
+                catch
+                {
+                    // Best-effort async release
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref ReleaseKeysInFlight, 0);
+                }
+            });
+        }
+    }
+
+    private static void LatchPause(string reason, string detail, bool releaseKeysAsync)
+    {
+        bool newlyPaused = false;
+        lock (GuardLock)
+        {
+            if (!GuardPaused)
+            {
+                GuardPaused = true;
+                GuardPauseReason = reason ?? "paused";
+                GuardPauseDetail = detail ?? string.Empty;
+                GuardPausedAtUtc = DateTime.UtcNow.ToString("o");
+                GuardPauseCount++;
+                newlyPaused = true;
+            }
+        }
+        if (newlyPaused)
+        {
+            if (releaseKeysAsync)
+            {
+                QueueReleaseHeldKeysAsync();
+            }
+            else
+            {
+                try { ReleaseAllHeldKeys(); } catch {}
+            }
+        }
+    }
+
+    private static void MoveCursorInternal(int x, int y)
+    {
+        lock (GuardLock)
+        {
+            LastAgentCursorX = x;
+            LastAgentCursorY = y;
+            BaselineCursorX = x;
+            BaselineCursorY = y;
+            LastAgentMoveTick = Environment.TickCount;
+        }
+        SetCursorPos(x, y);
+    }
+
+    private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                {
+                    KBDLLHOOKSTRUCT kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    if (kb.dwExtraInfo != AGENT_INPUT_MARKER)
+                    {
+                        bool ctrlDown = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+                        bool altDown = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+                        if (kb.vkCode == 0x1B && ctrlDown && altDown)
+                        {
+                            lock (GuardLock)
+                            {
+                                GuardLastHumanInputKind = "hotkey:ctrl+alt+esc";
+                                GuardLastHumanInputUtc = DateTime.UtcNow.ToString("o");
+                            }
+                            LatchPause("hotkey_emergency_stop", "Global emergency hotkey Ctrl+Alt+Esc pressed.", true);
+                        }
+                        else if ((kb.flags & LLKHF_INJECTED) == 0)
+                        {
+                            bool shouldPause = false;
+                            lock (GuardLock)
+                            {
+                                if (GuardDetectHumanTakeover && (GuardActiveActionDepth > 0 || GuardArmed) && !GuardPaused)
+                                {
+                                    GuardLastHumanInputKind = "keyboard:vk=" + kb.vkCode;
+                                    GuardLastHumanInputUtc = DateTime.UtcNow.ToString("o");
+                                    shouldPause = true;
+                                }
+                            }
+                            if (shouldPause)
+                            {
+                                LatchPause("human_takeover", "Real keyboard input detected (vk=" + kb.vkCode + ").", true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Never throw inside a Windows hook callback
+        }
+        return CallNextHookEx(KbHookHandle, nCode, wParam, lParam);
+    }
+
+    private static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                MSLLHOOKSTRUCT ms = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                if (ms.dwExtraInfo != AGENT_INPUT_MARKER)
+                {
+                    bool isInjected = (ms.flags & LLMHF_INJECTED) != 0;
+                    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
+                        msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+                    {
+                        if (!isInjected)
+                        {
+                            bool shouldPause = false;
+                            lock (GuardLock)
+                            {
+                                if (GuardDetectHumanTakeover && (GuardActiveActionDepth > 0 || GuardArmed) && !GuardPaused)
+                                {
+                                    GuardLastHumanInputKind = "mouse:msg=0x" + msg.ToString("X");
+                                    GuardLastHumanInputUtc = DateTime.UtcNow.ToString("o");
+                                    shouldPause = true;
+                                }
+                            }
+                            if (shouldPause)
+                            {
+                                LatchPause("human_takeover", "Real mouse button/wheel input detected.", true);
+                            }
+                        }
+                    }
+                    else if (msg == WM_MOUSEMOVE)
+                    {
+                        bool active = false;
+                        bool detect = false;
+                        bool alreadyPaused = false;
+                        bool isRecentAgentMove = false;
+                        int threshold = 20;
+                        int baseX = -99999;
+                        int baseY = -99999;
+
+                        lock (GuardLock)
+                        {
+                            active = (GuardActiveActionDepth > 0 || GuardArmed);
+                            detect = GuardDetectHumanTakeover;
+                            alreadyPaused = GuardPaused;
+                            threshold = GuardMouseMoveThresholdPx;
+                            baseX = BaselineCursorX;
+                            baseY = BaselineCursorY;
+                            uint elapsed = unchecked((uint)(Environment.TickCount - LastAgentMoveTick));
+                            if (elapsed <= 150u && Math.Abs(ms.pt.X - LastAgentCursorX) <= 8 && Math.Abs(ms.pt.Y - LastAgentCursorY) <= 8)
+                            {
+                                isRecentAgentMove = true;
+                            }
+                        }
+
+                        if (!isRecentAgentMove && active && !alreadyPaused)
+                        {
+                            if (ms.pt.X <= 1 && ms.pt.Y <= 1)
+                            {
+                                lock (GuardLock)
+                                {
+                                    GuardLastHumanInputKind = "corner_failsafe:(" + ms.pt.X + "," + ms.pt.Y + ")";
+                                    GuardLastHumanInputUtc = DateTime.UtcNow.ToString("o");
+                                }
+                                LatchPause("corner_failsafe", "Cursor moved to top-left corner (" + ms.pt.X + ", " + ms.pt.Y + ").", true);
+                            }
+                            else if (!isInjected && detect && baseX > -90000 && baseY > -90000)
+                            {
+                                int dx = Math.Abs(ms.pt.X - baseX);
+                                int dy = Math.Abs(ms.pt.Y - baseY);
+                                if (dx + dy >= threshold)
+                                {
+                                    lock (GuardLock)
+                                    {
+                                        GuardLastHumanInputKind = "mouse_move:(" + ms.pt.X + "," + ms.pt.Y + ")";
+                                        GuardLastHumanInputUtc = DateTime.UtcNow.ToString("o");
+                                    }
+                                    LatchPause("human_takeover", "Real mouse movement detected (" + ms.pt.X + ", " + ms.pt.Y + ").", true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Never throw inside a Windows hook callback
+        }
+        return CallNextHookEx(MouseHookHandle, nCode, wParam, lParam);
+    }
+
+    public static void StartInputGuard()
+    {
+        lock (GuardLock)
+        {
+            if (GuardThread != null && GuardThread.IsAlive)
+            {
+                return;
+            }
+        }
+
+        ManualResetEvent initDone = new ManualResetEvent(false);
+        Thread t = new Thread(delegate()
+        {
+            GuardThreadId = GetCurrentThreadId();
+            KbHookDelegate = new LowLevelProc(KeyboardHookCallback);
+            MouseHookDelegate = new LowLevelProc(MouseHookCallback);
+
+            IntPtr hMod = IntPtr.Zero;
+            try
+            {
+                using (Process curProc = Process.GetCurrentProcess())
+                using (ProcessModule curMod = curProc.MainModule)
+                {
+                    if (curMod != null)
+                    {
+                        hMod = GetModuleHandle(curMod.ModuleName);
+                    }
+                }
+            }
+            catch
+            {
+                hMod = IntPtr.Zero;
+            }
+
+            KbHookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, KbHookDelegate, hMod, 0);
+            if (KbHookHandle == IntPtr.Zero)
+            {
+                KbHookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, KbHookDelegate, IntPtr.Zero, 0);
+            }
+            MouseHookHandle = SetWindowsHookEx(WH_MOUSE_LL, MouseHookDelegate, hMod, 0);
+            if (MouseHookHandle == IntPtr.Zero)
+            {
+                MouseHookHandle = SetWindowsHookEx(WH_MOUSE_LL, MouseHookDelegate, IntPtr.Zero, 0);
+            }
+
+            lock (GuardLock)
+            {
+                KbHookActive = (KbHookHandle != IntPtr.Zero);
+                MouseHookActive = (MouseHookHandle != IntPtr.Zero);
+            }
+
+            initDone.Set();
+
+            try
+            {
+                WINMSG msg;
+                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
+            }
+            finally
+            {
+                if (KbHookHandle != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(KbHookHandle);
+                    KbHookHandle = IntPtr.Zero;
+                }
+                if (MouseHookHandle != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(MouseHookHandle);
+                    MouseHookHandle = IntPtr.Zero;
+                }
+                lock (GuardLock)
+                {
+                    KbHookActive = false;
+                    MouseHookActive = false;
+                }
+            }
+        });
+
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.STA);
+        t.Name = "DesktopControlInputGuard";
+        lock (GuardLock)
+        {
+            GuardThread = t;
+        }
+        t.Start();
+        initDone.WaitOne(2000);
+        initDone.Dispose();
+    }
+
+    public static void ShutdownInputGuard()
+    {
+        uint tid = 0;
+        Thread t = null;
+        lock (GuardLock)
+        {
+            tid = GuardThreadId;
+            t = GuardThread;
+        }
+        if (tid != 0)
+        {
+            try { PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch {}
+        }
+        if (t != null && t.IsAlive)
+        {
+            try { t.Join(1000); } catch {}
+        }
+        lock (GuardLock)
+        {
+            GuardThread = null;
+            GuardThreadId = 0;
+        }
+    }
+
+    public static Dictionary<string, object> GetGuardStatus()
+    {
+        Dictionary<string, object> hooks = new Dictionary<string, object>();
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        lock (GuardLock)
+        {
+            hooks["keyboard"] = KbHookActive;
+            hooks["mouse"] = MouseHookActive;
+
+            res["paused"] = GuardPaused;
+            res["pauseReason"] = GuardPauseReason;
+            res["pauseDetail"] = GuardPauseDetail;
+            res["pausedAtUtc"] = GuardPausedAtUtc;
+            res["pauseCount"] = GuardPauseCount;
+            res["cancelCount"] = GuardCancelCount;
+            res["lastCancelReason"] = GuardLastCancelReason;
+            res["armed"] = GuardArmed;
+            res["activeActionDepth"] = GuardActiveActionDepth;
+            res["detectHumanTakeover"] = GuardDetectHumanTakeover;
+            res["mouseMoveThresholdPx"] = GuardMouseMoveThresholdPx;
+            res["emergencyHotkey"] = GuardEmergencyHotkey;
+            res["lastHumanInputKind"] = GuardLastHumanInputKind;
+            res["lastHumanInputUtc"] = GuardLastHumanInputUtc;
+            res["hooksActive"] = hooks;
+        }
+        res["heldKeys"] = GetHeldKeyNamesSnapshot();
+        return res;
+    }
+
+    public static void BeginAutomationAction(string label, bool ignoreFailsafe)
+    {
+        CheckFailsafe(ignoreFailsafe);
+        POINT pt;
+        bool hasPt = GetCursorPos(out pt);
+        lock (GuardLock)
+        {
+            if (hasPt)
+            {
+                BaselineCursorX = pt.X;
+                BaselineCursorY = pt.Y;
+            }
+            GuardActiveActionDepth++;
+        }
+    }
+
+    public static void EndAutomationAction()
+    {
+        POINT pt;
+        bool hasPt = GetCursorPos(out pt);
+        lock (GuardLock)
+        {
+            if (GuardActiveActionDepth > 0)
+            {
+                GuardActiveActionDepth--;
+            }
+            if (hasPt && !GuardPaused)
+            {
+                BaselineCursorX = pt.X;
+                BaselineCursorY = pt.Y;
+            }
+        }
+    }
+
+    public static Dictionary<string, object> GuardControl(
+        string action, string reason, int? mouseMoveThresholdPx, bool? detectHumanTakeover, string emergencyHotkey)
+    {
+        string act = string.IsNullOrWhiteSpace(action) ? "status" : action.Trim().ToLowerInvariant();
+        if (act == "status")
+        {
+            return GetGuardStatus();
+        }
+        if (act == "pause")
+        {
+            string detail = string.IsNullOrWhiteSpace(reason) ? "Manually paused via desktop_guard_control." : reason.Trim();
+            LatchPause("manual_pause", detail, false);
+            return GetGuardStatus();
+        }
+        if (act == "resume")
+        {
+            POINT pt;
+            if (GetCursorPos(out pt) && pt.X <= 1 && pt.Y <= 1)
+            {
+                throw new InvalidOperationException("Cannot resume while cursor is still in top-left corner (" + pt.X + ", " + pt.Y + "). Move cursor away first.");
+            }
+            lock (GuardLock)
+            {
+                GuardPaused = false;
+                GuardPauseReason = string.Empty;
+                GuardPauseDetail = string.Empty;
+                GuardPausedAtUtc = string.Empty;
+                if (GetCursorPos(out pt))
+                {
+                    BaselineCursorX = pt.X;
+                    BaselineCursorY = pt.Y;
+                    LastAgentCursorX = pt.X;
+                    LastAgentCursorY = pt.Y;
+                }
+                LastAgentMoveTick = Environment.TickCount;
+            }
+            return GetGuardStatus();
+        }
+        if (act == "cancel")
+        {
+            ReleaseAllHeldKeys();
+            POINT pt;
+            lock (GuardLock)
+            {
+                GuardPaused = false;
+                GuardPauseReason = string.Empty;
+                GuardPauseDetail = string.Empty;
+                GuardPausedAtUtc = string.Empty;
+                GuardArmed = false;
+                GuardCancelCount++;
+                GuardLastCancelReason = string.IsNullOrWhiteSpace(reason) ? "Cancelled by user/agent." : reason.Trim();
+                if (GetCursorPos(out pt))
+                {
+                    BaselineCursorX = pt.X;
+                    BaselineCursorY = pt.Y;
+                    LastAgentCursorX = pt.X;
+                    LastAgentCursorY = pt.Y;
+                }
+            }
+            return GetGuardStatus();
+        }
+        if (act == "arm")
+        {
+            POINT pt;
+            lock (GuardLock)
+            {
+                if (GuardPaused)
+                {
+                    throw new InvalidOperationException("Cannot arm guard while paused. Call resume or cancel first.");
+                }
+                GuardArmed = true;
+                if (GetCursorPos(out pt))
+                {
+                    BaselineCursorX = pt.X;
+                    BaselineCursorY = pt.Y;
+                    LastAgentCursorX = pt.X;
+                    LastAgentCursorY = pt.Y;
+                }
+                LastAgentMoveTick = Environment.TickCount;
+            }
+            return GetGuardStatus();
+        }
+        if (act == "disarm")
+        {
+            lock (GuardLock)
+            {
+                GuardArmed = false;
+            }
+            return GetGuardStatus();
+        }
+        if (act == "configure")
+        {
+            lock (GuardLock)
+            {
+                if (mouseMoveThresholdPx.HasValue)
+                {
+                    GuardMouseMoveThresholdPx = Math.Max(5, Math.Min(200, mouseMoveThresholdPx.Value));
+                }
+                if (detectHumanTakeover.HasValue)
+                {
+                    GuardDetectHumanTakeover = detectHumanTakeover.Value;
+                }
+                if (!string.IsNullOrWhiteSpace(emergencyHotkey))
+                {
+                    GuardEmergencyHotkey = emergencyHotkey.Trim().ToLowerInvariant();
+                }
+            }
+            return GetGuardStatus();
+        }
+        throw new ArgumentException("Unsupported guard_control action: " + action + ". Expected 'status', 'pause', 'resume', 'cancel', 'arm', 'disarm', or 'configure'.");
+    }
+
+    private static void GetMonitorDpi(Screen s, out uint dpiX, out uint dpiY)
+    {
+        dpiX = 96;
+        dpiY = 96;
+        try
+        {
+            POINT center;
+            center.X = s.Bounds.X + (s.Bounds.Width / 2);
+            center.Y = s.Bounds.Y + (s.Bounds.Height / 2);
+            IntPtr hMon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            if (hMon != IntPtr.Zero)
+            {
+                uint dx = 96, dy = 96;
+                int hr = GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out dx, out dy);
+                if (hr == 0 && dx > 0 && dy > 0)
+                {
+                    dpiX = dx;
+                    dpiY = dy;
+                }
+            }
+        }
+        catch
+        {
+            dpiX = 96;
+            dpiY = 96;
+        }
+    }
+
+    private static int GetWindowMonitorIndex(IntPtr hWnd)
+    {
+        try
+        {
+            Screen[] screens = Screen.AllScreens;
+            Screen target = Screen.FromHandle(hWnd);
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (string.Equals(screens[i].DeviceName, target.DeviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+        }
+        catch {}
+        return 0;
+    }
+
+    private static int GetPointMonitorIndex(int x, int y)
+    {
+        try
+        {
+            Screen[] screens = Screen.AllScreens;
+            System.Drawing.Point pt = new System.Drawing.Point(x, y);
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (screens[i].Bounds.Contains(pt))
+                {
+                    return i;
+                }
+            }
+        }
+        catch {}
+        return 0;
+    }
+
+    private static uint GetSafeWindowDpi(IntPtr hWnd)
+    {
+        try
+        {
+            uint dpi = GetDpiForWindow(hWnd);
+            if (dpi > 0) return dpi;
+        }
+        catch {}
+        try
+        {
+            Screen s = Screen.FromHandle(hWnd);
+            uint dx, dy;
+            GetMonitorDpi(s, out dx, out dy);
+            return dx;
+        }
+        catch {}
+        return 96;
+    }
+
     public static void CheckFailsafe(bool ignoreFailsafe)
     {
+        bool paused = false;
+        string pReason = string.Empty;
+        string pDetail = string.Empty;
+        lock (GuardLock)
+        {
+            paused = GuardPaused;
+            pReason = GuardPauseReason;
+            pDetail = GuardPauseDetail;
+        }
+        if (paused)
+        {
+            throw new InvalidOperationException("[PAUSED:" + pReason + "] 已暂停，等你指令。原因: " + pDetail + " 请调用 desktop_guard_control(action='resume') 继续，或 desktop_guard_control(action='cancel') 取消当前任务。");
+        }
+
         if (ignoreFailsafe)
         {
             return;
@@ -280,15 +1015,8 @@ public static class DesktopWin32
         {
             if (pt.X <= 1 && pt.Y <= 1)
             {
-                try
-                {
-                    ReleaseAllHeldKeys();
-                }
-                catch
-                {
-                    // Best-effort key release on fail-safe
-                }
-                throw new InvalidOperationException("Fail-safe triggered: cursor is in top-left corner (" + pt.X + ", " + pt.Y + "). All held virtual keys were released. Move cursor away or pass ignoreFailsafe=true.");
+                LatchPause("corner_failsafe", "Cursor is in top-left corner (" + pt.X + ", " + pt.Y + ").", false);
+                throw new InvalidOperationException("[PAUSED:corner_failsafe] 已暂停，等你指令。原因: 光标位于左上角急停区 (" + pt.X + ", " + pt.Y + ")，已释放所有按住的按键。请移开鼠标后调用 desktop_guard_control(action='resume') 或 desktop_guard_control(action='cancel')。");
             }
         }
     }
@@ -344,7 +1072,7 @@ public static class DesktopWin32
         throw new ArgumentException("Either hwnd or titleContains must be provided.");
     }
 
-    private static POINT ResolvePoint(int x, int y, string coordSpace, long? windowHwnd, string windowTitleContains)
+    public static POINT ResolvePoint(int x, int y, string coordSpace, long? windowHwnd, string windowTitleContains)
     {
         string mode = string.IsNullOrEmpty(coordSpace) ? "screen" : coordSpace.Trim().ToLowerInvariant();
         if (mode == "screen")
@@ -468,6 +1196,9 @@ public static class DesktopWin32
             procName = string.Empty;
         }
 
+        uint dpi = GetSafeWindowDpi(hWnd);
+        int monIdx = GetWindowMonitorIndex(hWnd);
+
         Dictionary<string, object> info = new Dictionary<string, object>();
         info["hwnd"] = hWnd.ToInt64();
         info["title"] = title;
@@ -477,6 +1208,9 @@ public static class DesktopWin32
         info["isMinimized"] = IsIconic(hWnd);
         info["isMaximized"] = IsZoomed(hWnd);
         info["isForeground"] = (hWnd == fgHwnd);
+        info["dpi"] = (int)dpi;
+        info["dpiScale"] = Math.Round(dpi / 96.0, 4);
+        info["monitorIndex"] = monIdx;
         return info;
     }
 
@@ -492,12 +1226,17 @@ public static class DesktopWin32
         for (int i = 0; i < allScreens.Length; i++)
         {
             Screen s = allScreens[i];
+            uint dpiX, dpiY;
+            GetMonitorDpi(s, out dpiX, out dpiY);
             Dictionary<string, object> m = new Dictionary<string, object>();
             m["index"] = i;
             m["deviceName"] = s.DeviceName;
             m["primary"] = s.Primary;
             m["bounds"] = RectToDict(s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height);
             m["workingArea"] = RectToDict(s.WorkingArea.X, s.WorkingArea.Y, s.WorkingArea.Width, s.WorkingArea.Height);
+            m["dpiX"] = (int)dpiX;
+            m["dpiY"] = (int)dpiY;
+            m["scaleFactor"] = Math.Round(dpiX / 96.0, 4);
             monitors.Add(m);
         }
 
@@ -519,6 +1258,7 @@ public static class DesktopWin32
         result["monitors"] = monitors;
         result["cursor"] = cursor;
         result["foregroundWindow"] = fgInfo;
+        result["guardState"] = GetGuardStatus();
         return result;
     }
 
@@ -992,18 +1732,478 @@ public static class DesktopWin32
         public int Depth;
     }
 
+    public static Dictionary<string, object> CaptureRegionPngBytes(
+        int? x, int? y, int? width, int? height,
+        long? windowHwnd, string windowTitleContains, int? monitorIndex)
+    {
+        return CaptureRegionPngBytes(x, y, width, height, windowHwnd, windowTitleContains, monitorIndex, 1.0);
+    }
+
+    public static Dictionary<string, object> CaptureRegionPngBytes(
+        int? x, int? y, int? width, int? height,
+        long? windowHwnd, string windowTitleContains, int? monitorIndex, double upscale)
+    {
+        int rx, ry, rw, rh;
+        Dictionary<string, object> winInfo = null;
+        if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
+        {
+            rx = x.Value;
+            ry = y.Value;
+            rw = width.Value;
+            rh = height.Value;
+        }
+        else if ((windowHwnd.HasValue && windowHwnd.Value > 0) || !string.IsNullOrWhiteSpace(windowTitleContains))
+        {
+            IntPtr win = ResolveTargetWindow(windowHwnd, windowTitleContains, false);
+            RECT rc;
+            if (!GetWindowRect(win, out rc))
+            {
+                throw new InvalidOperationException("Failed to read target window rectangle.");
+            }
+            rx = rc.Left;
+            ry = rc.Top;
+            rw = rc.Right - rc.Left;
+            rh = rc.Bottom - rc.Top;
+            winInfo = BuildWindowInfo(win, GetForegroundWindow());
+        }
+        else if (monitorIndex.HasValue)
+        {
+            Screen[] screens = Screen.AllScreens;
+            int idx = monitorIndex.Value;
+            if (idx < 0 || idx >= screens.Length)
+            {
+                throw new ArgumentException("monitorIndex out of range: " + idx);
+            }
+            Rectangle b = screens[idx].Bounds;
+            rx = b.X;
+            ry = b.Y;
+            rw = b.Width;
+            rh = b.Height;
+        }
+        else
+        {
+            rx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            ry = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            rw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            rh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        }
+
+        if (rw <= 0 || rh <= 0)
+        {
+            throw new ArgumentException("Capture region width and height must be positive.");
+        }
+
+        using (Bitmap bmp = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(rx, ry, 0, 0, new Size(rw, rh), CopyPixelOperation.SourceCopy);
+            }
+            double effScale = (upscale > 1.0) ? upscale : 1.0;
+            // Clamp so largest edge stays within safe OCR limits (3840px)
+            int maxDim = Math.Max(rw, rh);
+            if (effScale > 1.0 && (maxDim * effScale) > 3840.0)
+            {
+                effScale = Math.Max(1.0, 3840.0 / maxDim);
+            }
+            Bitmap toEncode = bmp;
+            Bitmap scaled = null;
+            try
+            {
+                if (effScale > 1.05)
+                {
+                    int sw = Math.Max(1, (int)Math.Round(rw * effScale));
+                    int sh = Math.Max(1, (int)Math.Round(rh * effScale));
+                    scaled = new Bitmap(sw, sh, PixelFormat.Format32bppArgb);
+                    using (Graphics sg = Graphics.FromImage(scaled))
+                    {
+                        sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        sg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        sg.SmoothingMode = SmoothingMode.HighQuality;
+                        sg.DrawImage(bmp, 0, 0, sw, sh);
+                    }
+                    toEncode = scaled;
+                }
+                else
+                {
+                    effScale = 1.0;
+                }
+                byte[] pngBytes;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    toEncode.Save(ms, ImageFormat.Png);
+                    pngBytes = ms.ToArray();
+                }
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["pngBytes"] = pngBytes;
+                res["captureRect"] = RectToDict(rx, ry, rw, rh);
+                res["ocrScale"] = effScale;
+                res["window"] = winInfo;
+                return res;
+            }
+            finally
+            {
+                if (scaled != null) scaled.Dispose();
+            }
+        }
+    }
+
+    private static byte[] CaptureSmallRgb(int rx, int ry, int rw, int rh, out int outW, out int outH)
+    {
+        int maxW = 320;
+        outW = rw;
+        outH = rh;
+        if (rw > maxW)
+        {
+            outW = maxW;
+            outH = Math.Max(1, (int)Math.Round((double)rh * maxW / rw));
+        }
+
+        using (Bitmap cap = new Bitmap(rw, rh, PixelFormat.Format24bppRgb))
+        {
+            using (Graphics g = Graphics.FromImage(cap))
+            {
+                g.CopyFromScreen(rx, ry, 0, 0, new Size(rw, rh), CopyPixelOperation.SourceCopy);
+            }
+            Bitmap target = cap;
+            Bitmap scaled = null;
+            try
+            {
+                if (outW != rw || outH != rh)
+                {
+                    scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                    using (Graphics sg = Graphics.FromImage(scaled))
+                    {
+                        sg.InterpolationMode = InterpolationMode.Bilinear;
+                        sg.DrawImage(cap, 0, 0, outW, outH);
+                    }
+                    target = scaled;
+                }
+                Rectangle lockRect = new Rectangle(0, 0, outW, outH);
+                BitmapData bd = target.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int rowBytes = outW * 3;
+                    byte[] rgb = new byte[rowBytes * outH];
+                    for (int row = 0; row < outH; row++)
+                    {
+                        IntPtr srcRow = IntPtr.Add(bd.Scan0, row * bd.Stride);
+                        Marshal.Copy(srcRow, rgb, row * rowBytes, rowBytes);
+                    }
+                    return rgb;
+                }
+                finally
+                {
+                    target.UnlockBits(bd);
+                }
+            }
+            finally
+            {
+                if (scaled != null) scaled.Dispose();
+            }
+        }
+    }
+
+    public static Dictionary<string, object> CaptureDiffSnapshot(
+        string slot, long? windowHwnd, string windowTitleContains,
+        int? x, int? y, int? width, int? height)
+    {
+        string key = string.IsNullOrWhiteSpace(slot) ? "default" : slot.Trim();
+        int rx, ry, rw, rh;
+        long wHwnd = 0;
+
+        if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
+        {
+            rx = x.Value;
+            ry = y.Value;
+            rw = width.Value;
+            rh = height.Value;
+        }
+        else if ((windowHwnd.HasValue && windowHwnd.Value > 0) || !string.IsNullOrWhiteSpace(windowTitleContains))
+        {
+            IntPtr win = ResolveTargetWindow(windowHwnd, windowTitleContains, false);
+            RECT rc;
+            if (!GetWindowRect(win, out rc))
+            {
+                throw new InvalidOperationException("Failed to read target window rectangle.");
+            }
+            rx = rc.Left;
+            ry = rc.Top;
+            rw = rc.Right - rc.Left;
+            rh = rc.Bottom - rc.Top;
+            wHwnd = win.ToInt64();
+        }
+        else
+        {
+            rx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            ry = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            rw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            rh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        }
+
+        if (rw <= 0 || rh <= 0)
+        {
+            throw new ArgumentException("Diff capture region width and height must be positive.");
+        }
+
+        int outW, outH;
+        byte[] rgb = CaptureSmallRgb(rx, ry, rw, rh, out outW, out outH);
+
+        DiffSnapshotEntry entry = new DiffSnapshotEntry();
+        entry.Slot = key;
+        entry.Rgb = rgb;
+        entry.Width = outW;
+        entry.Height = outH;
+        entry.CaptureX = rx;
+        entry.CaptureY = ry;
+        entry.CaptureWidth = rw;
+        entry.CaptureHeight = rh;
+        entry.WindowHwnd = wHwnd;
+        entry.CapturedAtUtc = DateTime.UtcNow.ToString("o");
+
+        lock (DiffLock)
+        {
+            DiffSnapshots[key] = entry;
+        }
+
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        res["slot"] = key;
+        res["rect"] = RectToDict(rx, ry, rw, rh);
+        res["width"] = outW;
+        res["height"] = outH;
+        res["windowHwnd"] = wHwnd;
+        res["capturedAtUtc"] = entry.CapturedAtUtc;
+        return res;
+    }
+
+    public static Dictionary<string, object> CompareDiffSnapshot(
+        string slot, long? windowHwnd, string windowTitleContains,
+        int? x, int? y, int? width, int? height, double minDiffRatio)
+    {
+        string key = string.IsNullOrWhiteSpace(slot) ? "default" : slot.Trim();
+        DiffSnapshotEntry before = null;
+        lock (DiffLock)
+        {
+            if (!DiffSnapshots.TryGetValue(key, out before))
+            {
+                throw new InvalidOperationException("No diff snapshot found for slot '" + key + "'.");
+            }
+        }
+
+        int rx = before.CaptureX;
+        int ry = before.CaptureY;
+        int rw = before.CaptureWidth;
+        int rh = before.CaptureHeight;
+        bool windowMoved = false;
+
+        if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
+        {
+            rx = x.Value;
+            ry = y.Value;
+            rw = width.Value;
+            rh = height.Value;
+        }
+        else if ((windowHwnd.HasValue && windowHwnd.Value > 0) || !string.IsNullOrWhiteSpace(windowTitleContains) || before.WindowHwnd > 0)
+        {
+            long? targetHwnd = (windowHwnd.HasValue && windowHwnd.Value > 0) ? windowHwnd : (before.WindowHwnd > 0 ? (long?)before.WindowHwnd : null);
+            IntPtr win = ResolveTargetWindow(targetHwnd, windowTitleContains, false);
+            RECT rc;
+            if (GetWindowRect(win, out rc))
+            {
+                rx = rc.Left;
+                ry = rc.Top;
+                rw = rc.Right - rc.Left;
+                rh = rc.Bottom - rc.Top;
+                windowMoved = (rx != before.CaptureX || ry != before.CaptureY || rw != before.CaptureWidth || rh != before.CaptureHeight);
+            }
+        }
+
+        int curW, curH;
+        byte[] curRgb = CaptureSmallRgb(rx, ry, rw, rh, out curW, out curH);
+
+        int changedPixels = 0;
+        int totalPixels = Math.Max(1, before.Width * before.Height);
+        double diffRatio = 1.0;
+
+        if (curW == before.Width && curH == before.Height && curRgb.Length == before.Rgb.Length)
+        {
+            for (int i = 0; i < curRgb.Length; i += 3)
+            {
+                int db = Math.Abs(curRgb[i] - before.Rgb[i]);
+                int dg = Math.Abs(curRgb[i + 1] - before.Rgb[i + 1]);
+                int dr = Math.Abs(curRgb[i + 2] - before.Rgb[i + 2]);
+                if (db + dg + dr > 24)
+                {
+                    changedPixels++;
+                }
+            }
+            diffRatio = (double)changedPixels / totalPixels;
+        }
+        else
+        {
+            changedPixels = totalPixels;
+            diffRatio = 1.0;
+        }
+
+        double threshold = minDiffRatio >= 0 ? minDiffRatio : 0.002;
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        res["slot"] = key;
+        res["changed"] = (diffRatio >= threshold) || windowMoved;
+        res["diffRatio"] = Math.Round(diffRatio, 6);
+        res["minDiffRatio"] = threshold;
+        res["changedPixels"] = changedPixels;
+        res["totalPixels"] = totalPixels;
+        res["windowMoved"] = windowMoved;
+        res["beforeRect"] = RectToDict(before.CaptureX, before.CaptureY, before.CaptureWidth, before.CaptureHeight);
+        res["afterRect"] = RectToDict(rx, ry, rw, rh);
+        return res;
+    }
+
+    public static Dictionary<string, object> ValidateCoordinates(int x, int y, long? windowHwnd)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        bool inVirtualScreen = (x >= vx && x < vx + vw && y >= vy && y < vy + vh);
+
+        bool inWindow = true;
+        Dictionary<string, object> windowRectDict = null;
+        if (windowHwnd.HasValue && windowHwnd.Value > 0)
+        {
+            IntPtr hWnd = new IntPtr(windowHwnd.Value);
+            if (IsWindow(hWnd) && IsWindowVisible(hWnd))
+            {
+                RECT rc;
+                if (GetWindowRect(hWnd, out rc))
+                {
+                    inWindow = (x >= rc.Left && x < rc.Right && y >= rc.Top && y < rc.Bottom);
+                    windowRectDict = RectToDict(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+                }
+                else
+                {
+                    inWindow = false;
+                }
+            }
+            else
+            {
+                inWindow = false;
+            }
+        }
+
+        int monIdx = GetPointMonitorIndex(x, y);
+        double scale = 1.0;
+        try
+        {
+            Screen[] screens = Screen.AllScreens;
+            if (monIdx >= 0 && monIdx < screens.Length)
+            {
+                uint dx, dy;
+                GetMonitorDpi(screens[monIdx], out dx, out dy);
+                scale = Math.Round(dx / 96.0, 4);
+            }
+        }
+        catch {}
+
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        res["valid"] = inVirtualScreen && inWindow;
+        res["inVirtualScreen"] = inVirtualScreen;
+        res["inWindow"] = inWindow;
+        res["monitorIndex"] = monIdx;
+        res["dpiScale"] = scale;
+        res["virtualScreen"] = RectToDict(vx, vy, vw, vh);
+        if (windowRectDict != null)
+        {
+            res["windowRect"] = windowRectDict;
+        }
+        return res;
+    }
+
+    public static Dictionary<string, object> RecalculateWindowPoint(
+        long hwndValue, int origLeft, int origTop, int origWidth, int origHeight, int origScreenX, int origScreenY)
+    {
+        IntPtr hWnd = new IntPtr(hwndValue);
+        if (!IsWindow(hWnd) || !IsWindowVisible(hWnd))
+        {
+            throw new InvalidOperationException("Target window is no longer visible: " + hwndValue);
+        }
+        RECT rc;
+        if (!GetWindowRect(hWnd, out rc))
+        {
+            throw new InvalidOperationException("Failed to read live window rectangle.");
+        }
+        int curW = rc.Right - rc.Left;
+        int curH = rc.Bottom - rc.Top;
+        int dx = rc.Left - origLeft;
+        int dy = rc.Top - origTop;
+        int dw = curW - origWidth;
+        int dh = curH - origHeight;
+
+        int newX = origScreenX;
+        int newY = origScreenY;
+        bool recalc = false;
+
+        if (dx != 0 || dy != 0 || dw != 0 || dh != 0)
+        {
+            recalc = true;
+            if (dw == 0 && dh == 0)
+            {
+                newX = rc.Left + (origScreenX - origLeft);
+                newY = rc.Top + (origScreenY - origTop);
+            }
+            else if (origWidth > 0 && origHeight > 0)
+            {
+                double normX = (double)(origScreenX - origLeft) / origWidth;
+                double normY = (double)(origScreenY - origTop) / origHeight;
+                newX = rc.Left + (int)Math.Round(normX * curW);
+                newY = rc.Top + (int)Math.Round(normY * curH);
+            }
+        }
+
+        Dictionary<string, object> delta = new Dictionary<string, object>();
+        delta["dx"] = dx;
+        delta["dy"] = dy;
+        delta["dw"] = dw;
+        delta["dh"] = dh;
+
+        Dictionary<string, object> res = new Dictionary<string, object>();
+        res["x"] = newX;
+        res["y"] = newY;
+        res["recalculated"] = recalc;
+        res["windowDelta"] = delta;
+        res["currentWindowRect"] = RectToDict(rc.Left, rc.Top, curW, curH);
+        return res;
+    }
+
     public static Dictionary<string, object> InspectUiTree(
         long? hwndValue, string titleContains,
         string nameContains, string controlTypeFilter,
         int maxDepth, int maxNodes, bool includeOffscreen, int timeoutMs)
     {
+        return InspectUiTree(hwndValue, titleContains, nameContains, controlTypeFilter, null, maxDepth, maxNodes, includeOffscreen, timeoutMs);
+    }
+
+    public static Dictionary<string, object> InspectUiTree(
+        long? hwndValue, string titleContains,
+        string nameContains, string controlTypeFilter, string automationIdFilter,
+        int maxDepth, int maxNodes, bool includeOffscreen, int timeoutMs)
+    {
         IntPtr target = ResolveTargetWindow(hwndValue, titleContains, true);
+        RECT winRect;
+        GetWindowRect(target, out winRect);
+        int winW = Math.Max(1, winRect.Right - winRect.Left);
+        int winH = Math.Max(1, winRect.Bottom - winRect.Top);
+        uint winDpi = GetSafeWindowDpi(target);
+        double winScale = Math.Round(winDpi / 96.0, 4);
+        int winMonIdx = GetWindowMonitorIndex(target);
+
         int depthLimit = Math.Max(1, Math.Min(8, maxDepth > 0 ? maxDepth : 4));
         int nodeLimit = Math.Max(1, Math.Min(400, maxNodes > 0 ? maxNodes : 120));
         int timeBudgetMs = Math.Max(200, Math.Min(10000, timeoutMs > 0 ? timeoutMs : 3000));
 
         string nameFilter = string.IsNullOrWhiteSpace(nameContains) ? null : nameContains.Trim();
         string ctFilter = string.IsNullOrWhiteSpace(controlTypeFilter) ? null : controlTypeFilter.Trim();
+        string autoIdFilter = string.IsNullOrWhiteSpace(automationIdFilter) ? null : automationIdFilter.Trim();
 
         Stopwatch sw = Stopwatch.StartNew();
         AutomationElement root = AutomationElement.FromHandle(target);
@@ -1046,30 +2246,43 @@ public static class DesktopWin32
                             ctName = ctName.Substring("ControlType.".Length);
                         }
                         string elName = info.Name ?? string.Empty;
+                        string elAutoId = info.AutomationId ?? string.Empty;
 
                         bool matchesName = (nameFilter == null) || (elName.IndexOf(nameFilter, StringComparison.OrdinalIgnoreCase) >= 0);
                         bool matchesCt = (ctFilter == null) || ctName.Equals(ctFilter, StringComparison.OrdinalIgnoreCase);
+                        bool matchesAutoId = (autoIdFilter == null) || (elAutoId.IndexOf(autoIdFilter, StringComparison.OrdinalIgnoreCase) >= 0);
 
-                        if (matchesName && matchesCt)
+                        if (matchesName && matchesCt && matchesAutoId)
                         {
                             int rx = (int)Math.Round(rect.X);
                             int ry = (int)Math.Round(rect.Y);
                             int rw = (int)Math.Round(rect.Width);
                             int rh = (int)Math.Round(rect.Height);
+                            int cx = rx + (rw / 2);
+                            int cy = ry + (rh / 2);
 
                             Dictionary<string, object> node = new Dictionary<string, object>();
                             node["name"] = elName;
                             node["controlType"] = ctName;
-                            node["automationId"] = info.AutomationId ?? string.Empty;
+                            node["automationId"] = elAutoId;
                             node["className"] = info.ClassName ?? string.Empty;
                             node["isEnabled"] = info.IsEnabled;
                             node["depth"] = cur.Depth;
                             node["rect"] = RectToDict(rx, ry, rw, rh);
 
                             Dictionary<string, object> center = new Dictionary<string, object>();
-                            center["x"] = rx + (rw / 2);
-                            center["y"] = ry + (rh / 2);
+                            center["x"] = cx;
+                            center["y"] = cy;
                             node["center"] = center;
+
+                            Dictionary<string, object> relCenter = new Dictionary<string, object>();
+                            relCenter["rx"] = cx - winRect.Left;
+                            relCenter["ry"] = cy - winRect.Top;
+                            relCenter["normX"] = Math.Round((double)(cx - winRect.Left) / winW, 4);
+                            relCenter["normY"] = Math.Round((double)(cy - winRect.Top) / winH, 4);
+                            node["windowRelativeCenter"] = relCenter;
+                            node["dpiScale"] = winScale;
+                            node["monitorIndex"] = winMonIdx;
 
                             if (!info.IsPassword)
                             {
@@ -1145,14 +2358,14 @@ public static class DesktopWin32
         CheckFailsafe(ignoreFailsafe);
         if (durationMs <= 0)
         {
-            SetCursorPos(targetX, targetY);
+            MoveCursorInternal(targetX, targetY);
             return;
         }
 
         POINT start;
         if (!GetCursorPos(out start))
         {
-            SetCursorPos(targetX, targetY);
+            MoveCursorInternal(targetX, targetY);
             return;
         }
 
@@ -1164,7 +2377,7 @@ public static class DesktopWin32
             double t = (double)i / steps;
             int nx = start.X + (int)Math.Round((targetX - start.X) * t);
             int ny = start.Y + (int)Math.Round((targetY - start.Y) * t);
-            SetCursorPos(nx, ny);
+            MoveCursorInternal(nx, ny);
             if (i < steps)
             {
                 Thread.Sleep(stepDelay);
@@ -1178,6 +2391,7 @@ public static class DesktopWin32
         inputs[0].type = INPUT_MOUSE;
         inputs[0].u.mi.dwFlags = flags;
         inputs[0].u.mi.mouseData = mouseData;
+        inputs[0].u.mi.dwExtraInfo = AGENT_INPUT_MARKER;
         uint sent = SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         if (sent == 0)
         {
@@ -1271,7 +2485,7 @@ public static class DesktopWin32
         if (x.HasValue && y.HasValue)
         {
             POINT target = ResolvePoint(x.Value, y.Value, coordSpace, windowHwnd, windowTitleContains);
-            SetCursorPos(target.X, target.Y);
+            MoveCursorInternal(target.X, target.Y);
             Thread.Sleep(25);
         }
         else if (x.HasValue || y.HasValue)
@@ -1322,7 +2536,7 @@ public static class DesktopWin32
         POINT endPt = ResolvePoint(toX, toY, coordSpace, windowHwnd, windowTitleContains);
         int dragMs = durationMs > 0 ? durationMs : 200;
 
-        SetCursorPos(startPt.X, startPt.Y);
+        MoveCursorInternal(startPt.X, startPt.Y);
         Thread.Sleep(30);
         PressModifiers(modSpecs);
         SendMouseFlags(downFlag, 0);
@@ -1370,7 +2584,7 @@ public static class DesktopWin32
         if (x.HasValue && y.HasValue)
         {
             POINT target = ResolvePoint(x.Value, y.Value, coordSpace, windowHwnd, windowTitleContains);
-            SetCursorPos(target.X, target.Y);
+            MoveCursorInternal(target.X, target.Y);
             Thread.Sleep(25);
         }
         else if (x.HasValue || y.HasValue)
@@ -1650,6 +2864,8 @@ public static class DesktopWin32
             inputs[0].u.ki.dwFlags = (ext ? KEYEVENTF_EXTENDEDKEY : 0u) | (keyUp ? KEYEVENTF_KEYUP : 0u);
         }
 
+        inputs[0].u.ki.dwExtraInfo = AGENT_INPUT_MARKER;
+
         uint sent = SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         if (sent == 0)
         {
@@ -1664,6 +2880,7 @@ public static class DesktopWin32
         inputs[0].u.ki.wVk = 0;
         inputs[0].u.ki.wScan = (ushort)ch;
         inputs[0].u.ki.dwFlags = KEYEVENTF_UNICODE | (keyUp ? KEYEVENTF_KEYUP : 0u);
+        inputs[0].u.ki.dwExtraInfo = AGENT_INPUT_MARKER;
         uint sent = SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         if (sent == 0)
         {
@@ -2061,6 +3278,538 @@ public static class DesktopWin32
 '@
 
 Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies $referencedAssemblies
+[DesktopWin32]::StartInputGuard()
+
+$script:winRtOcrInitialized = $false
+$script:winRtOcrEngine = $null
+$script:winRtOcrLang = ''
+$script:winRtAsTaskGeneric = $null
+
+function Initialize-WinRtOcr {
+    if ($script:winRtOcrInitialized) { return }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+    $null = [Windows.Storage.Streams.DataWriter, Windows.Storage.Streams, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
+
+    $script:winRtAsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $engine) {
+        $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+        if ($langs.Count -gt 0) {
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0])
+        }
+    }
+    if ($null -eq $engine) {
+        throw "No Windows OCR recognizer language is available on this machine."
+    }
+    $script:winRtOcrEngine = $engine
+    $script:winRtOcrLang = $engine.RecognizerLanguage.LanguageTag
+    $script:winRtOcrInitialized = $true
+}
+
+function Await-WinRtOp($winRtOp, $resultType) {
+    $netTask = $script:winRtAsTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($winRtOp))
+    $netTask.Wait(15000) | Out-Null
+    return $netTask.Result
+}
+
+function Normalize-OcrCompareText([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return '' }
+    $sb = New-Object System.Text.StringBuilder
+    $prevSpace = $false
+    foreach ($ch in $text.ToLowerInvariant().ToCharArray()) {
+        if ([char]::IsWhiteSpace($ch)) {
+            if (-not $prevSpace -and $sb.Length -gt 0) {
+                [void]$sb.Append(' ')
+                $prevSpace = $true
+            }
+        } else {
+            [void]$sb.Append($ch)
+            $prevSpace = $false
+        }
+    }
+    return $sb.ToString().Trim()
+}
+
+function Strip-AllSpaces([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return '' }
+    return ($text.ToLowerInvariant() -replace '\s+', '')
+}
+
+function Normalize-OcrConfusables([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return '' }
+    return ($text.ToLowerInvariant() -replace '[il|]', 'l' -replace '0', 'o')
+}
+
+function Invoke-WinRtOcr($p) {
+    Initialize-WinRtOcr
+
+    $region = Get-Prop $p 'region' $null
+    $rx = To-NullableInt (Get-Prop $region 'x' $null)
+    $ry = To-NullableInt (Get-Prop $region 'y' $null)
+    $rw = To-NullableInt (Get-Prop $region 'width' $null)
+    $rh = To-NullableInt (Get-Prop $region 'height' $null)
+
+    $winTarget = Get-Prop $p 'window' $null
+    $whwnd = To-NullableLong (Get-Prop $winTarget 'hwnd' $null)
+    $wtitle = [string](Get-Prop $winTarget 'titleContains' '')
+    if (-not $whwnd -and [string]::IsNullOrWhiteSpace($wtitle)) {
+        $whwnd = To-NullableLong (Get-Prop $p 'hwnd' $null)
+        $wtitle = [string](Get-Prop $p 'titleContains' '')
+    }
+    $monIdx = To-NullableInt (Get-Prop $p 'monitorIndex' $null)
+    $searchText = [string](Get-Prop $p 'searchText' '')
+    $maxLines = [int](Get-Prop $p 'maxLines' 200)
+    $includeWords = [bool](Get-Prop $p 'includeWords' $false)
+    $upscale = [double](Get-Prop $p 'upscale' 2.0)
+
+    $cap = [DesktopWin32]::CaptureRegionPngBytes($rx, $ry, $rw, $rh, $whwnd, $wtitle, $monIdx, $upscale)
+    $pngBytes = [byte[]]$cap['pngBytes']
+    $capRect = $cap['captureRect']
+    $ocrScale = [double]$cap['ocrScale']
+    if ($ocrScale -le 0) { $ocrScale = 1.0 }
+    $winInfo = $cap['window']
+
+    $ras = $null
+    $writer = $null
+    $softBmp = $null
+    try {
+        $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt(0))
+        $writer.WriteBytes($pngBytes)
+        $null = Await-WinRtOp ($writer.StoreAsync()) ([UInt32])
+        $null = $writer.DetachStream()
+        $writer.Dispose()
+        $writer = $null
+        $ras.Seek(0)
+
+        $decoder = Await-WinRtOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $softBmp = Await-WinRtOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrRes = Await-WinRtOp ($script:winRtOcrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+
+        $capX = [int]$capRect['x']
+        $capY = [int]$capRect['y']
+        $winLeft = if ($null -ne $winInfo) { [int]$winInfo['rect']['x'] } else { $capX }
+        $winTop = if ($null -ne $winInfo) { [int]$winInfo['rect']['y'] } else { $capY }
+        $winW = if ($null -ne $winInfo) { [Math]::Max(1, [int]$winInfo['rect']['width']) } else { [Math]::Max(1, [int]$capRect['width']) }
+        $winH = if ($null -ne $winInfo) { [Math]::Max(1, [int]$winInfo['rect']['height']) } else { [Math]::Max(1, [int]$capRect['height']) }
+
+        $queryNorm = Strip-AllSpaces $searchText
+        $linesOut = New-Object System.Collections.ArrayList
+        $matchesOut = New-Object System.Collections.ArrayList
+
+        $ocrLines = @($ocrRes.Lines)
+        foreach ($line in $ocrLines) {
+            $words = @($line.Words)
+            if ($words.Count -eq 0) { continue }
+
+            $minX = [double]::PositiveInfinity
+            $minY = [double]::PositiveInfinity
+            $maxX = [double]::NegativeInfinity
+            $maxY = [double]::NegativeInfinity
+
+            $compactBuilder = New-Object System.Text.StringBuilder
+            $wordSpans = New-Object System.Collections.ArrayList
+            $wordsJson = New-Object System.Collections.ArrayList
+
+            for ($wi = 0; $wi -lt $words.Count; $wi++) {
+                $w = $words[$wi]
+                $wr = $w.BoundingRect
+                $wx1 = [double]$wr.X / $ocrScale
+                $wy1 = [double]$wr.Y / $ocrScale
+                $wx2 = ($wr.X + [double]$wr.Width) / $ocrScale
+                $wy2 = ($wr.Y + [double]$wr.Height) / $ocrScale
+                if ($wx1 -lt $minX) { $minX = $wx1 }
+                if ($wy1 -lt $minY) { $minY = $wy1 }
+                if ($wx2 -gt $maxX) { $maxX = $wx2 }
+                if ($wy2 -gt $maxY) { $maxY = $wy2 }
+
+                $wCompact = Strip-AllSpaces ([string]$w.Text)
+                $startIdx = $compactBuilder.Length
+                [void]$compactBuilder.Append($wCompact)
+                $endIdx = $compactBuilder.Length
+                [void]$wordSpans.Add(@{
+                    start = $startIdx
+                    end = $endIdx
+                    x1 = $wx1; y1 = $wy1; x2 = $wx2; y2 = $wy2
+                    text = [string]$w.Text
+                })
+
+                if ($includeWords) {
+                    $sx = $capX + [int][Math]::Round($wx1)
+                    $sy = $capY + [int][Math]::Round($wy1)
+                    $sw = [Math]::Max(1, [int][Math]::Round([double]$wr.Width / $ocrScale))
+                    $sh = [Math]::Max(1, [int][Math]::Round([double]$wr.Height / $ocrScale))
+                    [void]$wordsJson.Add(@{
+                        text = [string]$w.Text
+                        rect = @{ x = $sx; y = $sy; width = $sw; height = $sh }
+                        center = @{ x = $sx + [int]($sw / 2); y = $sy + [int]($sh / 2) }
+                    })
+                }
+            }
+
+            $lsx = $capX + [int][Math]::Round($minX)
+            $lsy = $capY + [int][Math]::Round($minY)
+            $lsw = [Math]::Max(1, [int][Math]::Round($maxX - $minX))
+            $lsh = [Math]::Max(1, [int][Math]::Round($maxY - $minY))
+
+            if ($linesOut.Count -lt $maxLines) {
+                $lineObj = @{
+                    text = [string]$line.Text
+                    compactText = $compactBuilder.ToString()
+                    rect = @{ x = $lsx; y = $lsy; width = $lsw; height = $lsh }
+                    center = @{ x = $lsx + [int]($lsw / 2); y = $lsy + [int]($lsh / 2) }
+                }
+                if ($includeWords) {
+                    $lineObj['words'] = @($wordsJson)
+                }
+                [void]$linesOut.Add($lineObj)
+            }
+
+            if (-not [string]::IsNullOrEmpty($queryNorm)) {
+                $lineCompact = $compactBuilder.ToString()
+                $fuzzyLine = Normalize-OcrConfusables $lineCompact
+                $fuzzyQuery = Normalize-OcrConfusables $queryNorm
+
+                $matchedOnLine = $false
+                foreach ($pass in @('exact', 'fuzzy')) {
+                    if ($pass -eq 'fuzzy' -and $matchedOnLine) { break }
+                    $haystack = if ($pass -eq 'exact') { $lineCompact } else { $fuzzyLine }
+                    $needle = if ($pass -eq 'exact') { $queryNorm } else { $fuzzyQuery }
+                    $isFuzzy = ($pass -eq 'fuzzy')
+
+                    $searchFrom = 0
+                    while ($searchFrom -lt $haystack.Length) {
+                        $pos = $haystack.IndexOf($needle, $searchFrom, [StringComparison]::OrdinalIgnoreCase)
+                        if ($pos -lt 0) { break }
+                        $matchEnd = $pos + $needle.Length
+
+                        $mx1 = [double]::PositiveInfinity
+                        $my1 = [double]::PositiveInfinity
+                        $mx2 = [double]::NegativeInfinity
+                        $my2 = [double]::NegativeInfinity
+                        $matchedTextParts = New-Object System.Collections.ArrayList
+
+                        foreach ($sp in $wordSpans) {
+                            if ($sp.end -gt $pos -and $sp.start -lt $matchEnd) {
+                                if ($sp.x1 -lt $mx1) { $mx1 = $sp.x1 }
+                                if ($sp.y1 -lt $my1) { $my1 = $sp.y1 }
+                                if ($sp.x2 -gt $mx2) { $mx2 = $sp.x2 }
+                                if ($sp.y2 -gt $my2) { $my2 = $sp.y2 }
+                                [void]$matchedTextParts.Add($sp.text)
+                            }
+                        }
+
+                        if ($mx1 -lt [double]::PositiveInfinity) {
+                            $rxOut = $capX + [int][Math]::Round($mx1)
+                            $ryOut = $capY + [int][Math]::Round($my1)
+                            $rwOut = [Math]::Max(1, [int][Math]::Round($mx2 - $mx1))
+                            $rhOut = [Math]::Max(1, [int][Math]::Round($my2 - $my1))
+                            $cxOut = $rxOut + [int]($rwOut / 2)
+                            $cyOut = $ryOut + [int]($rhOut / 2)
+                            $exact = (-not $isFuzzy) -and ($lineCompact.Equals($queryNorm, [StringComparison]::OrdinalIgnoreCase))
+                            $score = if ($isFuzzy) { 0.78 } elseif ($exact) { 1.0 } else { 0.85 }
+
+                            $matchedOnLine = $true
+                            [void]$matchesOut.Add(@{
+                                text = ($matchedTextParts -join '')
+                                lineText = [string]$line.Text
+                                exact = $exact
+                                fuzzyMatch = $isFuzzy
+                                score = $score
+                                rect = @{ x = $rxOut; y = $ryOut; width = $rwOut; height = $rhOut }
+                                center = @{ x = $cxOut; y = $cyOut }
+                                windowRelativeCenter = @{
+                                    rx = $cxOut - $winLeft
+                                    ry = $cyOut - $winTop
+                                    normX = [Math]::Round([double]($cxOut - $winLeft) / $winW, 4)
+                                    normY = [Math]::Round([double]($cyOut - $winTop) / $winH, 4)
+                                }
+                            })
+                        }
+                        $searchFrom = $pos + [Math]::Max(1, $needle.Length)
+                    }
+                }
+            }
+        }
+
+        $sortedMatches = @($matchesOut | Sort-Object -Property @{ Expression = { $_.score }; Descending = $true })
+
+        $result = @{
+            language = $script:winRtOcrLang
+            ocrScale = [Math]::Round($ocrScale, 3)
+            captureRect = $capRect
+            fullText = [string]$ocrRes.Text
+            lineCount = $ocrLines.Count
+            lines = @($linesOut)
+            matches = $sortedMatches
+        }
+        if ($null -ne $winInfo) {
+            $result['window'] = $winInfo
+        }
+        return $result
+    }
+    finally {
+        if ($null -ne $softBmp) { $softBmp.Dispose() }
+        if ($null -ne $writer) { $writer.Dispose() }
+        if ($null -ne $ras) { $ras.Dispose() }
+    }
+}
+
+function Invoke-LocateElement($p) {
+    $hwnd = To-NullableLong (Get-Prop $p 'hwnd' $null)
+    $titleContains = [string](Get-Prop $p 'titleContains' '')
+    $scope = [string](Get-Prop $p 'scope' 'window')
+    $strategy = ([string](Get-Prop $p 'strategy' 'fused')).Trim().ToLowerInvariant()
+    $automationId = [string](Get-Prop $p 'automationId' '')
+    $name = [string](Get-Prop $p 'name' '')
+    $text = [string](Get-Prop $p 'text' '')
+    $controlType = [string](Get-Prop $p 'controlType' '')
+    $crossCheck = [bool](Get-Prop $p 'crossCheck' $false)
+    $maxDepth = [int](Get-Prop $p 'maxDepth' 5)
+    $maxNodes = [int](Get-Prop $p 'maxNodes' 250)
+    $timeoutMs = [int](Get-Prop $p 'timeoutMs' 4000)
+    $visualHint = Get-Prop $p 'visualHint' $null
+
+    $queryText = if (-not [string]::IsNullOrWhiteSpace($text)) { $text } else { $name }
+    $windowSnapshot = $null
+    $targetHwndVal = $hwnd
+
+    if ($scope -ne 'screen') {
+        $winList = $null
+        if ($hwnd -or -not [string]::IsNullOrWhiteSpace($titleContains)) {
+            $winInfo = [DesktopWin32]::InspectUiTree($hwnd, $titleContains, '', '', '', 1, 1, $false, 1000)
+            $windowSnapshot = $winInfo['window']
+            $targetHwndVal = To-NullableLong $windowSnapshot['hwnd']
+        } else {
+            $scr = [DesktopWin32]::GetScreenInfo()
+            if ($null -ne $scr['foregroundWindow']) {
+                $windowSnapshot = $scr['foregroundWindow']
+                $targetHwndVal = To-NullableLong $windowSnapshot['hwnd']
+            }
+        }
+    }
+
+    $uiaResult = @{ attempted = $false; found = $false; candidate = $null }
+    $ocrResult = @{ attempted = $false; found = $false; candidate = $null }
+    $visualResult = @{ attempted = $false; found = $false; candidate = $null }
+
+    # Channel 1: UIA
+    $wantUia = ($strategy -eq 'fused' -or $strategy -eq 'uia') -and (
+        -not [string]::IsNullOrWhiteSpace($automationId) -or
+        -not [string]::IsNullOrWhiteSpace($name) -or
+        -not [string]::IsNullOrWhiteSpace($text) -or
+        -not [string]::IsNullOrWhiteSpace($controlType)
+    )
+    if ($wantUia) {
+        $uiaResult.attempted = $true
+        try {
+            $tree = [DesktopWin32]::InspectUiTree($targetHwndVal, '', '', '', '', $maxDepth, $maxNodes, $false, $timeoutMs)
+            if ($null -eq $windowSnapshot -and $null -ne $tree['window']) {
+                $windowSnapshot = $tree['window']
+                $targetHwndVal = To-NullableLong $windowSnapshot['hwnd']
+            }
+            $bestNode = $null
+            $bestScore = 0
+            foreach ($node in @($tree['nodes'])) {
+                $score = 0
+                $nName = [string]$node['name']
+                $nAuto = [string]$node['automationId']
+                $nCt = [string]$node['controlType']
+                $nVal = if ($node.ContainsKey('value')) { [string]$node['value'] } else { '' }
+                $hasFilter = $false
+
+                if (-not [string]::IsNullOrWhiteSpace($automationId)) {
+                    $hasFilter = $true
+                    if ($nAuto.Equals($automationId.Trim(), [StringComparison]::OrdinalIgnoreCase)) { $score += 100 }
+                    elseif ($nAuto.IndexOf($automationId.Trim(), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 60 }
+                    else { continue }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($controlType)) {
+                    $hasFilter = $true
+                    if ($nCt.Equals($controlType.Trim(), [StringComparison]::OrdinalIgnoreCase)) { $score += 25 }
+                    else { continue }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($name)) {
+                    $hasFilter = $true
+                    if ($nName.Equals($name.Trim(), [StringComparison]::OrdinalIgnoreCase)) { $score += 80 }
+                    elseif ($nName.IndexOf($name.Trim(), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 50 }
+                    elseif ($nVal.IndexOf($name.Trim(), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 30 }
+                    else { continue }
+                } elseif (-not [string]::IsNullOrWhiteSpace($text)) {
+                    $hasFilter = $true
+                    if ($nName.Equals($text.Trim(), [StringComparison]::OrdinalIgnoreCase)) { $score += 75 }
+                    elseif ($nName.IndexOf($text.Trim(), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 45 }
+                    elseif ($nVal.IndexOf($text.Trim(), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 30 }
+                    else { continue }
+                }
+                if (-not $hasFilter) { continue }
+                if ([bool]$node['isEnabled']) { $score += 15 }
+                $nr = $node['rect']
+                if ([int]$nr['width'] -gt 0 -and [int]$nr['height'] -gt 0) { $score += 10 }
+
+                if ($score -gt $bestScore) {
+                    $bestScore = $score
+                    $bestNode = $node
+                }
+            }
+            if ($null -ne $bestNode) {
+                $uiaResult.found = $true
+                $uiaResult.candidate = @{
+                    score = $bestScore
+                    confidence = [Math]::Round([Math]::Min(1.0, $bestScore / 130.0), 3)
+                    label = if (-not [string]::IsNullOrEmpty($bestNode['name'])) { $bestNode['name'] } else { $bestNode['automationId'] }
+                    controlType = $bestNode['controlType']
+                    automationId = $bestNode['automationId']
+                    isEnabled = [bool]$bestNode['isEnabled']
+                    screenCenter = $bestNode['center']
+                    screenRect = $bestNode['rect']
+                    windowRelativeCenter = $bestNode['windowRelativeCenter']
+                    dpiScale = $bestNode['dpiScale']
+                    monitorIndex = $bestNode['monitorIndex']
+                }
+            }
+        } catch {
+            $uiaResult['error'] = $_.Exception.Message
+        }
+    }
+
+    # Channel 2: OCR
+    $wantOcr = ($strategy -eq 'ocr' -or ($strategy -eq 'fused' -and (-not $uiaResult.found -or $crossCheck))) -and (-not [string]::IsNullOrWhiteSpace($queryText))
+    if ($wantOcr) {
+        $ocrResult.attempted = $true
+        try {
+            $ocrParams = @{ searchText = $queryText; maxLines = 100 }
+            if ($scope -ne 'screen' -and $null -ne $targetHwndVal) {
+                $ocrParams['hwnd'] = [long]$targetHwndVal
+            }
+            $ocr = Invoke-WinRtOcr $ocrParams
+            if ($ocr['matches'].Count -gt 0) {
+                $m = $ocr['matches'][0]
+                $ocrResult.found = $true
+                $ocrResult.candidate = @{
+                    score = $m['score']
+                    confidence = $m['score']
+                    label = $m['text']
+                    lineText = $m['lineText']
+                    exact = $m['exact']
+                    screenCenter = $m['center']
+                    screenRect = $m['rect']
+                    windowRelativeCenter = $m['windowRelativeCenter']
+                    language = $ocr['language']
+                }
+            }
+        } catch {
+            $ocrResult['error'] = $_.Exception.Message
+        }
+    }
+
+    # Channel 3: Visual hint
+    if ($null -ne $visualHint -and ($strategy -eq 'fused' -or $strategy -eq 'visual')) {
+        $vx = Get-Prop $visualHint 'x' $null
+        $vy = Get-Prop $visualHint 'y' $null
+        if ($null -ne $vx -and $null -ne $vy) {
+            $visualResult.attempted = $true
+            try {
+                $vSpace = [string](Get-Prop $visualHint 'coordSpace' 'screen')
+                $pt = [DesktopWin32]::ResolvePoint([int]$vx, [int]$vy, $vSpace, $targetHwndVal, '')
+                $valV = [DesktopWin32]::ValidateCoordinates($pt.X, $pt.Y, $targetHwndVal)
+                $visualResult.found = $true
+                $visualResult.candidate = @{
+                    confidence = 0.6
+                    label = "visual($($pt.X),$($pt.Y))"
+                    screenCenter = @{ x = $pt.X; y = $pt.Y }
+                    screenRect = @{ x = $pt.X; y = $pt.Y; width = 1; height = 1 }
+                    valid = [bool]$valV['valid']
+                    monitorIndex = $valV['monitorIndex']
+                    dpiScale = $valV['dpiScale']
+                }
+            } catch {
+                $visualResult['error'] = $_.Exception.Message
+            }
+        }
+    }
+
+    # Discrepancies between channels
+    $foundChannels = New-Object System.Collections.ArrayList
+    if ($uiaResult.found) { [void]$foundChannels.Add(@{ name = 'uia'; pt = $uiaResult.candidate.screenCenter }) }
+    if ($ocrResult.found) { [void]$foundChannels.Add(@{ name = 'ocr'; pt = $ocrResult.candidate.screenCenter }) }
+    if ($visualResult.found) { [void]$foundChannels.Add(@{ name = 'visual'; pt = $visualResult.candidate.screenCenter }) }
+
+    $discrepancies = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $foundChannels.Count; $i++) {
+        for ($j = $i + 1; $j -lt $foundChannels.Count; $j++) {
+            $a = $foundChannels[$i]
+            $b = $foundChannels[$j]
+            $dx = [int]$b.pt['x'] - [int]$a.pt['x']
+            $dy = [int]$b.pt['y'] - [int]$a.pt['y']
+            $dist = [Math]::Round([Math]::Sqrt($dx * $dx + $dy * $dy), 1)
+            $note = if ($a.name -eq 'uia' -and $dist -gt 10) { "UIA preferred over $($b.name) (deviation ${dist}px)" } else { "deviation ${dist}px" }
+            [void]$discrepancies.Add(@{
+                pair = "$($a.name)_vs_$($b.name)"
+                dx = $dx
+                dy = $dy
+                distancePx = $dist
+                note = $note
+            })
+        }
+    }
+
+    # Priority: UIA > OCR > Visual
+    $selectedSource = $null
+    $selectedCand = $null
+    if ($uiaResult.found) {
+        $selectedSource = 'uia'
+        $selectedCand = $uiaResult.candidate
+    } elseif ($ocrResult.found) {
+        $selectedSource = 'ocr'
+        $selectedCand = $ocrResult.candidate
+    } elseif ($visualResult.found) {
+        $selectedSource = 'visual'
+        $selectedCand = $visualResult.candidate
+    }
+
+    $found = ($null -ne $selectedCand)
+    $targetOut = $null
+    if ($found) {
+        $sc = $selectedCand['screenCenter']
+        $checkHwnd = if ($scope -ne 'screen') { $targetHwndVal } else { [Nullable[long]]$null }
+        $validation = [DesktopWin32]::ValidateCoordinates([int]$sc['x'], [int]$sc['y'], $checkHwnd)
+        $targetOut = @{
+            screenCenter = $sc
+            screenRect = $selectedCand['screenRect']
+            windowRelativeCenter = $selectedCand['windowRelativeCenter']
+            label = $selectedCand['label']
+            valid = [bool]$validation['valid']
+            inVirtualScreen = [bool]$validation['inVirtualScreen']
+            inWindow = [bool]$validation['inWindow']
+            monitorIndex = $validation['monitorIndex']
+            dpiScale = $validation['dpiScale']
+        }
+    }
+
+    return @{
+        found = $found
+        strategy = $strategy
+        selectedSource = $selectedSource
+        confidence = if ($found) { $selectedCand['confidence'] } else { 0 }
+        target = $targetOut
+        windowSnapshot = $windowSnapshot
+        channels = @{
+            uia = $uiaResult
+            ocr = $ocrResult
+            visual = $visualResult
+        }
+        discrepancies = @($discrepancies)
+    }
+}
 
 function Write-JsonLine($obj) {
     $json = $obj | ConvertTo-Json -Depth 14 -Compress
@@ -2097,6 +3846,60 @@ function To-StringArray($val) {
 
 function Invoke-WorkerAction([string]$action, $p) {
     switch ($action) {
+        'guard_control' {
+            $gAct = [string](Get-Prop $p 'action' 'status')
+            $gReason = [string](Get-Prop $p 'reason' '')
+            $gThresh = To-NullableInt (Get-Prop $p 'mouseMoveThresholdPx' $null)
+            $gDetectRaw = Get-Prop $p 'detectHumanTakeover' $null
+            $gDetect = if ($null -eq $gDetectRaw) { [Nullable[bool]]$null } else { [Nullable[bool]][bool]$gDetectRaw }
+            $gHotkey = [string](Get-Prop $p 'emergencyHotkey' '')
+            return [DesktopWin32]::GuardControl($gAct, $gReason, $gThresh, $gDetect, $gHotkey)
+        }
+        'ocr' {
+            return Invoke-WinRtOcr $p
+        }
+        'locate_element' {
+            return Invoke-LocateElement $p
+        }
+        'diff_snapshot_capture' {
+            $slot = [string](Get-Prop $p 'slot' 'default')
+            $whwnd = To-NullableLong (Get-Prop $p 'hwnd' $null)
+            $wtitle = [string](Get-Prop $p 'titleContains' '')
+            $region = Get-Prop $p 'region' $null
+            $rx = To-NullableInt (Get-Prop $region 'x' $null)
+            $ry = To-NullableInt (Get-Prop $region 'y' $null)
+            $rw = To-NullableInt (Get-Prop $region 'width' $null)
+            $rh = To-NullableInt (Get-Prop $region 'height' $null)
+            return [DesktopWin32]::CaptureDiffSnapshot($slot, $whwnd, $wtitle, $rx, $ry, $rw, $rh)
+        }
+        'diff_snapshot_compare' {
+            $slot = [string](Get-Prop $p 'slot' 'default')
+            $whwnd = To-NullableLong (Get-Prop $p 'hwnd' $null)
+            $wtitle = [string](Get-Prop $p 'titleContains' '')
+            $region = Get-Prop $p 'region' $null
+            $rx = To-NullableInt (Get-Prop $region 'x' $null)
+            $ry = To-NullableInt (Get-Prop $region 'y' $null)
+            $rw = To-NullableInt (Get-Prop $region 'width' $null)
+            $rh = To-NullableInt (Get-Prop $region 'height' $null)
+            $minDiff = [double](Get-Prop $p 'minDiffRatio' 0.002)
+            return [DesktopWin32]::CompareDiffSnapshot($slot, $whwnd, $wtitle, $rx, $ry, $rw, $rh, $minDiff)
+        }
+        'validate_coords' {
+            $vx = [int](Get-Prop $p 'x' 0)
+            $vy = [int](Get-Prop $p 'y' 0)
+            $whwnd = To-NullableLong (Get-Prop $p 'hwnd' $null)
+            return [DesktopWin32]::ValidateCoordinates($vx, $vy, $whwnd)
+        }
+        'recalc_window_point' {
+            $whwnd = [long](Get-Prop $p 'hwnd' 0)
+            $ol = [int](Get-Prop $p 'origWindowLeft' 0)
+            $ot = [int](Get-Prop $p 'origWindowTop' 0)
+            $ow = [int](Get-Prop $p 'origWindowWidth' 0)
+            $oh = [int](Get-Prop $p 'origWindowHeight' 0)
+            $ox = [int](Get-Prop $p 'origScreenX' 0)
+            $oy = [int](Get-Prop $p 'origScreenY' 0)
+            return [DesktopWin32]::RecalculateWindowPoint($whwnd, $ol, $ot, $ow, $oh, $ox, $oy)
+        }
         'screen_info' {
             return [DesktopWin32]::GetScreenInfo()
         }
@@ -2147,11 +3950,12 @@ function Invoke-WorkerAction([string]$action, $p) {
             $titleContains = [string](Get-Prop $p 'titleContains' '')
             $nameContains = [string](Get-Prop $p 'nameContains' '')
             $controlType = [string](Get-Prop $p 'controlType' '')
+            $automationId = [string](Get-Prop $p 'automationId' '')
             $maxDepth = [int](Get-Prop $p 'maxDepth' 4)
             $maxNodes = [int](Get-Prop $p 'maxNodes' 120)
             $includeOffscreen = [bool](Get-Prop $p 'includeOffscreen' $false)
             $timeoutMs = [int](Get-Prop $p 'timeoutMs' 3000)
-            return [DesktopWin32]::InspectUiTree($hwnd, $titleContains, $nameContains, $controlType, $maxDepth, $maxNodes, $includeOffscreen, $timeoutMs)
+            return [DesktopWin32]::InspectUiTree($hwnd, $titleContains, $nameContains, $controlType, $automationId, $maxDepth, $maxNodes, $includeOffscreen, $timeoutMs)
         }
         'mouse_move' {
             $x = [int](Get-Prop $p 'x' 0)
@@ -2467,7 +4271,22 @@ try {
             $action = [string](Get-Prop $req 'action' '')
             $p = Get-Prop $req 'params' $null
 
-            $result = Invoke-WorkerAction $action $p
+            $interactiveActions = @(
+                'focus_window', 'manage_window', 'mouse_move', 'mouse_click', 'mouse_drag', 'mouse_scroll',
+                'key_press', 'key_state', 'key_sequence', 'type_text', 'launch_app', 'batch'
+            )
+            if ($interactiveActions -contains $action) {
+                $ignFs = [bool](Get-Prop $p 'ignoreFailsafe' $false)
+                [DesktopWin32]::BeginAutomationAction($action, $ignFs)
+                try {
+                    $result = Invoke-WorkerAction $action $p
+                }
+                finally {
+                    [DesktopWin32]::EndAutomationAction()
+                }
+            } else {
+                $result = Invoke-WorkerAction $action $p
+            }
             Write-JsonLine @{ id = $reqId; ok = $true; result = $result }
         }
         catch {
@@ -2481,4 +4300,5 @@ try {
 }
 finally {
     try { [DesktopWin32]::ReleaseAllHeldKeys() | Out-Null } catch {}
+    try { [DesktopWin32]::ShutdownInputGuard() } catch {}
 }

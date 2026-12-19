@@ -5,18 +5,18 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = join(__dirname, 'win_worker.ps1');
-const SERVER_INFO = { name: 'desktop-control-mcp', version: '2.1.0' };
+const SERVER_INFO = { name: 'desktop-control-mcp', version: '2.2.0' };
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_WORKER_TIMEOUT_MS = 35000;
 
 const SERVER_INSTRUCTIONS = [
-  'Desktop Control (Computer Use v2.1) controls the local Windows desktop via standard OS APIs.',
-  'Workflow: Observe -> Focus -> Act -> Verify.',
-  '1) Prefer desktop_ui_tree on the foreground or target window to get exact clickable control centers without guessing; use desktop_screenshot (optionally with window targeting or grid:true) for visual state.',
-  "2) Mouse tools support 4 coordSpace modes: 'screen' (physical pixels), 'last_screenshot' (pixel coords from latest screenshot), 'normalized' (0..1000 coords mapped to latest capture or virtual screen), and 'window' (relative to window top-left).",
-  "3) Virtual keyboard control: use desktop_key_press / desktop_key_state / desktop_key_sequence with inputMode:'scancode' for scan-code-sensitive or keyboard-driven software, desktop_type_text with mode:'keystrokes' when an app ignores Unicode events, and desktop_key_release_all to safely release held keys.",
-  '4) Chain multi-step UI sequences cleanly with desktop_batch (and captureAfter:true) or pass screenshotAfterMs on interactive tools to reduce round-trips.',
-  '5) Safety: Top-left corner (x <= 1 && y <= 1) triggers an immediate fail-safe abort and releases held keys unless ignoreFailsafe:true. Always confirm with the user before destructive, financial, security, or external-communication actions.',
+  'Desktop Control (Computer Use v2.2.0) controls the local Windows desktop via standard OS APIs with safety guardrails.',
+  'Workflow: Observe -> Locate (UIA > OCR > Visual) -> Act -> Verify (Retry once with fallback, never blind-click).',
+  '1) Prefer desktop_locate_element (3-way fusion: UIA + WinRT OCR + visual hint with discrepancy reporting & DPI/window validation) or desktop_ui_tree to get exact control centers; use desktop_ocr for text detection on custom/canvas UI.',
+  '2) Prefer desktop_act_and_verify for interactive UI steps: it verifies target existence before acting, recalculates coordinates if the window moved, checks post-action state (UIA / OCR / window / visual diff), retries once with a fallback strategy if verification fails, and reports honestly with screenshot + screen state if still stuck.',
+  "3) Mouse tools support 4 coordSpace modes: 'screen' (physical pixels), 'last_screenshot' (pixels from latest screenshot), 'normalized' (0..1000), and 'window' (relative to target window top-left).",
+  "4) Virtual keyboard control: desktop_key_press / desktop_key_state / desktop_key_sequence support inputMode:'auto'|'scancode'|'vk', desktop_type_text supports 'unicode'|'keystrokes', and desktop_key_release_all releases held keys.",
+  '5) Hard Safety Guard (desktop_guard_control): Top-left corner (0,0), global hotkey Ctrl+Alt+Esc, or real human keyboard/mouse input during automation immediately latches PAUSED and releases held keys. NEVER bypass PAUSED or auto-resume — wait for explicit user instruction (resume or cancel). Confirm before payments, delete/overwrite, messaging, security settings, software installs, or shutdown/reboot.',
 ].join(' ');
 
 const COORD_SPACE_PROP = {
@@ -270,6 +270,7 @@ const TOOLS = [
         titleContains: { type: 'string', description: 'Optional window title substring.' },
         nameContains: { type: 'string', description: 'Filter controls whose Name contains this substring (case-insensitive).' },
         controlType: { type: 'string', description: "Filter by UIA ControlType (e.g. 'Button', 'Edit', 'MenuItem', 'ListItem', 'TabItem')." },
+        automationId: { type: 'string', description: 'Filter controls whose AutomationId contains this substring (case-insensitive).' },
         maxDepth: { type: 'integer', default: 4, minimum: 1, maximum: 8, description: 'Max BFS traversal depth (1..8, default 4).' },
         maxNodes: { type: 'integer', default: 120, minimum: 1, maximum: 400, description: 'Max returned nodes (1..400, default 120).' },
         includeOffscreen: { type: 'boolean', default: false, description: 'Include offscreen elements (default false).' },
@@ -807,6 +808,248 @@ const TOOLS = [
       openWorldHint: false,
     },
   },
+  {
+    name: 'desktop_ocr',
+    description:
+      'Run zero-dependency Windows WinRT OCR on a window, monitor, region, or full screen. Returns recognized lines and CJK-aware matching bounding boxes/centers for searchText in physical screen pixels.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        window: {
+          type: 'object',
+          description: 'Optional target window (hwnd or titleContains).',
+          properties: {
+            hwnd: { type: 'integer' },
+            titleContains: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+        hwnd: { type: 'integer', description: 'Shortcut for window.hwnd.' },
+        titleContains: { type: 'string', description: 'Shortcut for window.titleContains.' },
+        monitorIndex: { type: 'integer', minimum: 0, description: 'Optional 0-based monitor index.' },
+        region: {
+          type: 'object',
+          properties: {
+            x: { type: 'integer' },
+            y: { type: 'integer' },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
+        searchText: { type: 'string', description: 'Optional text to locate (space-insensitive for CJK text).' },
+        upscale: { type: 'number', default: 2.0, minimum: 1.0, maximum: 3.0, description: 'Image upscale factor before OCR to improve small-font accuracy (default 2.0).' },
+        maxLines: { type: 'integer', default: 200, minimum: 1, maximum: 500 },
+        includeWords: { type: 'boolean', default: false },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Recognize Text (OCR)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'desktop_locate_element',
+    description:
+      'Three-way element location fusion: UIA (automationId/name/controlType) > WinRT OCR > visualHint. Reports per-channel results, coordinate discrepancies (preferring UIA when inconsistent), DPI scale, monitor index, window-relative coords, and coordinate validity.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hwnd: { type: 'integer', description: 'Optional target window handle.' },
+        titleContains: { type: 'string', description: 'Optional target window title substring.' },
+        scope: {
+          type: 'string',
+          enum: ['window', 'screen'],
+          default: 'window',
+          description: "Search scope ('window' default or 'screen').",
+        },
+        strategy: {
+          type: 'string',
+          enum: ['fused', 'uia', 'ocr', 'visual'],
+          default: 'fused',
+          description: "Location strategy: 'fused' (UIA > OCR > Visual), 'uia', 'ocr', or 'visual'.",
+        },
+        automationId: { type: 'string' },
+        name: { type: 'string' },
+        text: { type: 'string' },
+        controlType: { type: 'string' },
+        visualHint: {
+          type: 'object',
+          description: 'Optional fallback/cross-check coordinates from visual inspection.',
+          properties: {
+            x: { type: 'integer' },
+            y: { type: 'integer' },
+            coordSpace: COORD_SPACE_PROP,
+          },
+          required: ['x', 'y'],
+          additionalProperties: false,
+        },
+        crossCheck: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, also runs OCR even if UIA already matched, to record any UIA vs OCR deviation.',
+        },
+        maxDepth: { type: 'integer', default: 5, minimum: 1, maximum: 8 },
+        maxNodes: { type: 'integer', default: 250, minimum: 1, maximum: 400 },
+        timeoutMs: { type: 'integer', default: 4000, minimum: 200, maximum: 10000 },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Locate UI Element (UIA/OCR/Visual)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'desktop_guard_control',
+    description:
+      'Inspect or control the emergency-stop & human-takeover guard (WH_KEYBOARD_LL / WH_MOUSE_LL hooks). Actions: status, pause, resume, cancel, arm, disarm, configure. When paused by Ctrl+Alt+Esc, top-left (0,0), or real human input, all interactive tools stay blocked until explicit resume or cancel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'pause', 'resume', 'cancel', 'arm', 'disarm', 'configure'],
+          default: 'status',
+        },
+        reason: { type: 'string', description: 'Optional reason recorded for pause/cancel.' },
+        mouseMoveThresholdPx: {
+          type: 'integer',
+          minimum: 5,
+          maximum: 200,
+          description: 'Manhattan pixel displacement threshold for human mouse takeover detection (default 20).',
+        },
+        detectHumanTakeover: {
+          type: 'boolean',
+          description: 'Enable/disable pausing when real physical keyboard/mouse input is detected during automation.',
+        },
+        emergencyHotkey: {
+          type: 'string',
+          description: "Emergency hotkey label (currently enforced in hook: 'ctrl+alt+esc').",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Emergency Stop & Takeover Guard',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'desktop_act_and_verify',
+    description:
+      'Observe-Plan-Act-Verify closed loop: validates target exists before acting (never blind-clicks), auto-recalculates coordinates if the target window moved/resized, performs the action, verifies post-action state (UIA / OCR / window / visual diff), retries once with a fallback strategy if verification fails, and reports exact stuck step + screen state + screenshot if still unsuccessful.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'double_click', 'right_click', 'type_text', 'key_press', 'scroll', 'focus_window', 'manage_window'],
+          description: 'Action to perform inside the closed loop.',
+        },
+        target: {
+          type: 'object',
+          description: 'Target window and/or element descriptor for pre-check and fused location.',
+          properties: {
+            hwnd: { type: 'integer' },
+            titleContains: { type: 'string' },
+            scope: { type: 'string', enum: ['window', 'screen'], default: 'window' },
+            strategy: { type: 'string', enum: ['fused', 'uia', 'ocr', 'visual'], default: 'fused' },
+            automationId: { type: 'string' },
+            name: { type: 'string' },
+            text: { type: 'string' },
+            controlType: { type: 'string' },
+            crossCheck: { type: 'boolean', default: false },
+            visualHint: {
+              type: 'object',
+              properties: {
+                x: { type: 'integer' },
+                y: { type: 'integer' },
+                coordSpace: COORD_SPACE_PROP,
+              },
+              required: ['x', 'y'],
+              additionalProperties: false,
+            },
+            maxDepth: { type: 'integer', default: 5, minimum: 1, maximum: 8 },
+          },
+          additionalProperties: false,
+        },
+        params: {
+          type: 'object',
+          description: 'Action parameters (e.g. text, clearFirst, pressEnter, mode, combo, clicks, delta, direction, modifiers, inputMode, manageAction, snap).',
+        },
+        verify: {
+          type: 'object',
+          description: 'Post-action verification criteria. If omitted, defaults to checking visual change on target window/screen.',
+          properties: {
+            waitAfterMs: { type: 'integer', default: 350, minimum: 0, maximum: 10000 },
+            expectVisualChange: { type: 'boolean' },
+            minVisualDiffRatio: { type: 'number', default: 0.002, minimum: 0, maximum: 1 },
+            expectUia: {
+              type: 'object',
+              properties: {
+                hwnd: { type: 'integer' },
+                titleContains: { type: 'string' },
+                automationId: { type: 'string' },
+                nameContains: { type: 'string' },
+                controlType: { type: 'string' },
+                valueContains: { type: 'string' },
+                exists: { type: 'boolean', default: true },
+                isEnabled: { type: 'boolean' },
+                maxDepth: { type: 'integer', default: 5, minimum: 1, maximum: 8 },
+              },
+              additionalProperties: false,
+            },
+            expectOcr: {
+              type: 'object',
+              properties: {
+                hwnd: { type: 'integer' },
+                titleContains: { type: 'string' },
+                textContains: { type: 'string' },
+                present: { type: 'boolean', default: true },
+              },
+              required: ['textContains'],
+              additionalProperties: false,
+            },
+            expectWindow: {
+              type: 'object',
+              properties: {
+                titleContains: { type: 'string' },
+                exists: { type: 'boolean', default: true },
+                isForeground: { type: 'boolean' },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+        autoFocus: { type: 'boolean', default: true },
+        retryWithFallback: { type: 'boolean', default: true },
+        includeScreenshot: { type: 'boolean', default: true },
+        ignoreFailsafe: FAILSAFE_PROP,
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Observe-Act-Verify Closed Loop',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
 ];
 
 function sleep(ms) {
@@ -1013,6 +1256,509 @@ async function maybeAppendScreenshot(content, screenshotAfterMs) {
   return [...content, ...formatScreenshotContent(shot)];
 }
 
+function isPausedError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('[PAUSED:');
+}
+
+function hasElementSelector(target) {
+  if (!target || typeof target !== 'object') return false;
+  return Boolean(target.automationId || target.name || target.text || target.controlType || target.visualHint);
+}
+
+async function captureScreenState(targetHwnd, targetTitle) {
+  const state = {};
+  try {
+    const info = await worker.call('screen_info', {});
+    state.foregroundWindow = info.foregroundWindow || null;
+    state.cursor = info.cursor || null;
+    state.guardState = info.guardState || null;
+  } catch (e) {
+    state.screenInfoError = e instanceof Error ? e.message : String(e);
+  }
+  try {
+    const wins = await worker.call('list_windows', {});
+    state.visibleWindows = (wins.windows || []).slice(0, 12).map((w) => ({
+      hwnd: w.hwnd,
+      title: w.title,
+      processName: w.processName,
+      isForeground: w.isForeground,
+    }));
+  } catch (e) {
+    state.listWindowsError = e instanceof Error ? e.message : String(e);
+  }
+  let shot = null;
+  try {
+    const shotOpts = {};
+    if (targetHwnd || targetTitle) {
+      shotOpts.window = targetHwnd ? { hwnd: targetHwnd } : { titleContains: targetTitle };
+    }
+    shot = await worker.call('screenshot', shotOpts);
+  } catch {
+    try {
+      shot = await worker.call('screenshot', {});
+    } catch {
+      shot = null;
+    }
+  }
+  return { state, shot };
+}
+
+async function runPostVerification(verifyOpts, targetHwnd, targetTitle, diffSlot) {
+  const checks = [];
+  const hasExplicit = Boolean(verifyOpts.expectUia || verifyOpts.expectOcr || verifyOpts.expectWindow);
+  const wantVisual = verifyOpts.expectVisualChange === true || (!hasExplicit && verifyOpts.expectVisualChange !== false);
+
+  if (verifyOpts.expectWindow) {
+    const ew = verifyOpts.expectWindow;
+    const winsRes = await worker.call('list_windows', { titleContains: ew.titleContains || '' });
+    const wins = Array.isArray(winsRes.windows) ? winsRes.windows : [];
+    const expectedExists = ew.exists !== false;
+    const existsOk = expectedExists ? wins.length > 0 : wins.length === 0;
+    let fgOk = true;
+    if (ew.isForeground === true) {
+      fgOk = wins.some((w) => w.isForeground);
+    } else if (ew.isForeground === false) {
+      fgOk = !wins.some((w) => w.isForeground);
+    }
+    checks.push({
+      type: 'window',
+      ok: existsOk && fgOk,
+      expectedExists,
+      matchedCount: wins.length,
+      fgOk,
+      sampleTitles: wins.slice(0, 3).map((w) => w.title),
+    });
+  }
+
+  if (verifyOpts.expectUia) {
+    const eu = verifyOpts.expectUia;
+    const tree = await worker.call('ui_tree', {
+      hwnd: eu.hwnd || targetHwnd || undefined,
+      titleContains: eu.hwnd ? undefined : eu.titleContains || (targetHwnd ? undefined : targetTitle),
+      automationId: eu.automationId || undefined,
+      nameContains: eu.nameContains || undefined,
+      controlType: eu.controlType || undefined,
+      maxDepth: eu.maxDepth || 5,
+      maxNodes: 200,
+    });
+    let nodes = Array.isArray(tree.nodes) ? tree.nodes : [];
+    if (eu.valueContains) {
+      const needle = String(eu.valueContains).toLowerCase();
+      nodes = nodes.filter((n) => String(n.value || '').toLowerCase().includes(needle));
+    }
+    if (typeof eu.isEnabled === 'boolean') {
+      nodes = nodes.filter((n) => Boolean(n.isEnabled) === eu.isEnabled);
+    }
+    const expectedExists = eu.exists !== false;
+    const ok = expectedExists ? nodes.length > 0 : nodes.length === 0;
+    checks.push({
+      type: 'uia',
+      ok,
+      expectedExists,
+      matchedCount: nodes.length,
+      sampleNodes: nodes.slice(0, 3).map((n) => ({ name: n.name, controlType: n.controlType, automationId: n.automationId, value: n.value })),
+    });
+  }
+
+  if (verifyOpts.expectOcr) {
+    const eo = verifyOpts.expectOcr;
+    const ocr = await worker.call('ocr', {
+      hwnd: eo.hwnd || targetHwnd || undefined,
+      titleContains: eo.hwnd ? undefined : eo.titleContains || (targetHwnd ? undefined : targetTitle),
+      searchText: eo.textContains,
+      maxLines: 120,
+    });
+    const matches = Array.isArray(ocr.matches) ? ocr.matches : [];
+    const expectedPresent = eo.present !== false;
+    const ok = expectedPresent ? matches.length > 0 : matches.length === 0;
+    checks.push({
+      type: 'ocr',
+      ok,
+      expectedPresent,
+      query: eo.textContains,
+      matchedCount: matches.length,
+      language: ocr.language,
+      sampleText: String(ocr.fullText || '').slice(0, 160),
+    });
+  }
+
+  if (wantVisual && diffSlot) {
+    const minDiff = Number.isFinite(Number(verifyOpts.minVisualDiffRatio)) ? Number(verifyOpts.minVisualDiffRatio) : 0.002;
+    const diff = await worker.call('diff_snapshot_compare', {
+      slot: diffSlot,
+      hwnd: targetHwnd || undefined,
+      titleContains: targetHwnd ? undefined : targetTitle,
+      minDiffRatio: minDiff,
+    });
+    checks.push({
+      type: 'visual_diff',
+      ok: Boolean(diff.changed),
+      ...diff,
+    });
+  }
+
+  const allOk = checks.length > 0 && checks.every((c) => c.ok);
+  return { ok: allOk, checks };
+}
+
+async function runActAndVerify(args = {}) {
+  const action = String(args.action || '').trim();
+  const target = args.target && typeof args.target === 'object' ? args.target : {};
+  const params = args.params && typeof args.params === 'object' ? args.params : {};
+  const verifyOpts = args.verify && typeof args.verify === 'object' ? args.verify : {};
+  const autoFocus = args.autoFocus !== false;
+  const retryWithFallback = args.retryWithFallback !== false;
+  const includeScreenshot = args.includeScreenshot !== false;
+  const ignoreFailsafe = Boolean(args.ignoreFailsafe);
+  const waitAfterMs = Number.isFinite(Number(verifyOpts.waitAfterMs))
+    ? Math.max(0, Math.min(10000, Math.round(Number(verifyOpts.waitAfterMs))))
+    : 350;
+
+  // Step 1: Check guard before doing anything
+  const guardBefore = await worker.call('guard_control', { action: 'status' });
+  if (guardBefore.paused) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            verified: false,
+            paused: true,
+            stuckAt: 'guard_precheck',
+            message: `[PAUSED:${guardBefore.pauseReason}] 已暂停，等你指令。原因: ${guardBefore.pauseDetail}`,
+            guardState: guardBefore,
+          }),
+        },
+      ],
+    };
+  }
+
+  const targetHwnd = target.hwnd || undefined;
+  const targetTitle = target.titleContains || undefined;
+  const needElementLocation =
+    ['click', 'double_click', 'right_click', 'scroll'].includes(action) ||
+    (action === 'type_text' && hasElementSelector(target));
+
+  // Auto-focus target window if requested
+  let activeHwnd = targetHwnd;
+  if (autoFocus && (targetHwnd || targetTitle) && action !== 'focus_window' && action !== 'manage_window') {
+    try {
+      const focused = await worker.call('focus_window', {
+        hwnd: targetHwnd,
+        titleContains: targetHwnd ? undefined : targetTitle,
+      });
+      if (focused && focused.hwnd) activeHwnd = focused.hwnd;
+      await sleep(80);
+    } catch (err) {
+      if (isPausedError(err)) {
+        const g = await worker.call('guard_control', { action: 'status' });
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, verified: false, paused: true, stuckAt: 'auto_focus', message: err.message, guardState: g }) }],
+        };
+      }
+      // Continue and let locate report failure honestly if target window is gone
+    }
+  }
+
+  const attempts = [];
+  const maxAttempts = retryWithFallback ? 2 : 1;
+  let lastLocation = null;
+  let lastVerification = null;
+  let stuckAt = null;
+  let finalStrategy = null;
+  let abortedByPause = false;
+  let pauseErrorMsg = '';
+
+  const buildAttemptPlan = (attemptIdx) => {
+    const baseStrat = target.strategy || 'fused';
+    if (attemptIdx === 1) {
+      return {
+        strategy: baseStrat,
+        maxDepth: target.maxDepth || 5,
+        typeMode: params.mode || 'unicode',
+      };
+    }
+    // Fallback strategy for attempt 2
+    const prev = attempts[0];
+    let nextStrat = baseStrat;
+    let nextDepth = Math.min(8, (target.maxDepth || 5) + 2);
+    let nextTypeMode = params.mode || 'unicode';
+
+    const prevSource = prev && prev.location && prev.location.selectedSource;
+    if (prevSource === 'uia') {
+      if (target.text || target.name) {
+        nextStrat = 'ocr';
+      } else if (target.visualHint) {
+        nextStrat = 'visual';
+      } else {
+        nextStrat = 'uia';
+      }
+    } else if (prevSource === 'ocr') {
+      nextStrat = target.automationId || target.controlType || target.name ? 'uia' : target.visualHint ? 'visual' : 'ocr';
+    } else if (!prevSource && baseStrat === 'uia' && (target.text || target.name)) {
+      nextStrat = 'ocr';
+    } else if (!prevSource && baseStrat === 'ocr' && (target.automationId || target.controlType || target.name)) {
+      nextStrat = 'uia';
+    }
+
+    if (action === 'type_text' && nextTypeMode === 'unicode') {
+      nextTypeMode = 'keystrokes';
+    }
+
+    return { strategy: nextStrat, maxDepth: nextDepth, typeMode: nextTypeMode };
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const plan = buildAttemptPlan(attempt);
+    const attemptLog = { attempt, plan, phase: 'observe' };
+    attempts.push(attemptLog);
+
+    try {
+      // Capture visual baseline before acting
+      const diffSlot = `act_verify_${Date.now()}_${attempt}`;
+      try {
+        await worker.call('diff_snapshot_capture', {
+          slot: diffSlot,
+          hwnd: activeHwnd,
+          titleContains: activeHwnd ? undefined : targetTitle,
+        });
+      } catch {
+        // Non-fatal if window not available yet
+      }
+
+      // Observe & Locate target element
+      let resolvedPoint = null;
+      if (needElementLocation) {
+        if (!hasElementSelector(target)) {
+          attemptLog.ok = false;
+          attemptLog.error = 'No element selector provided (automationId, name, text, controlType, or visualHint). Refusing blind click.';
+          stuckAt = `attempt_${attempt}:missing_selector`;
+          break;
+        }
+        const loc = await worker.call('locate_element', {
+          hwnd: activeHwnd,
+          titleContains: activeHwnd ? undefined : targetTitle,
+          scope: target.scope || 'window',
+          strategy: plan.strategy,
+          automationId: target.automationId || '',
+          name: target.name || '',
+          text: target.text || '',
+          controlType: target.controlType || '',
+          visualHint: target.visualHint || null,
+          crossCheck: Boolean(target.crossCheck),
+          maxDepth: plan.maxDepth,
+        });
+        attemptLog.location = loc;
+        lastLocation = loc;
+
+        if (!loc.found || !loc.target || !loc.target.valid) {
+          attemptLog.ok = false;
+          attemptLog.phase = 'precheck_failed';
+          attemptLog.error = !loc.found
+            ? `Element not found via strategy='${plan.strategy}'. Refusing blind click.`
+            : `Located coordinates (${loc.target.screenCenter.x}, ${loc.target.screenCenter.y}) failed bounds validation (inVirtualScreen=${loc.target.inVirtualScreen}, inWindow=${loc.target.inWindow}).`;
+          stuckAt = `attempt_${attempt}:locate_failed`;
+          continue;
+        }
+
+        if (loc.windowSnapshot && loc.windowSnapshot.hwnd) {
+          activeHwnd = loc.windowSnapshot.hwnd;
+        }
+
+        resolvedPoint = { ...loc.target.screenCenter };
+        // Auto-recalculate if target window moved/resized between locate and act
+        if (loc.windowSnapshot && loc.windowSnapshot.hwnd && loc.windowSnapshot.rect && target.scope !== 'screen') {
+          try {
+            const recalc = await worker.call('recalc_window_point', {
+              hwnd: loc.windowSnapshot.hwnd,
+              origWindowLeft: loc.windowSnapshot.rect.x,
+              origWindowTop: loc.windowSnapshot.rect.y,
+              origWindowWidth: loc.windowSnapshot.rect.width,
+              origWindowHeight: loc.windowSnapshot.rect.height,
+              origScreenX: resolvedPoint.x,
+              origScreenY: resolvedPoint.y,
+            });
+            if (recalc && recalc.recalculated) {
+              attemptLog.recalculatedPoint = recalc;
+              resolvedPoint = { x: recalc.x, y: recalc.y };
+            }
+          } catch {
+            // Keep validated point if live recalc unavailable
+          }
+        }
+      }
+
+      // Act
+      attemptLog.phase = 'act';
+      let actionResult = null;
+      if (action === 'click' || action === 'double_click' || action === 'right_click') {
+        const clicks = action === 'double_click' ? 2 : Number(params.clicks || 1);
+        const button = action === 'right_click' ? 'right' : params.button || 'left';
+        actionResult = await worker.call('mouse_click', {
+          x: resolvedPoint.x,
+          y: resolvedPoint.y,
+          button,
+          clicks,
+          modifiers: params.modifiers || undefined,
+          coordSpace: 'screen',
+          ignoreFailsafe,
+        });
+      } else if (action === 'scroll') {
+        actionResult = await worker.call('mouse_scroll', {
+          x: resolvedPoint.x,
+          y: resolvedPoint.y,
+          delta: params.delta,
+          clicks: params.clicks !== undefined ? params.clicks : params.delta === undefined ? -3 : undefined,
+          direction: params.direction || 'vertical',
+          coordSpace: 'screen',
+          ignoreFailsafe,
+        });
+      } else if (action === 'type_text') {
+        if (resolvedPoint) {
+          await worker.call('mouse_click', {
+            x: resolvedPoint.x,
+            y: resolvedPoint.y,
+            button: 'left',
+            clicks: 1,
+            coordSpace: 'screen',
+            ignoreFailsafe,
+          });
+          await sleep(60);
+        }
+        actionResult = await worker.call('type_text', {
+          text: String(params.text ?? ''),
+          intervalMs: Number(params.intervalMs !== undefined ? params.intervalMs : 6),
+          pressEnter: Boolean(params.pressEnter),
+          clearFirst: Boolean(params.clearFirst),
+          mode: plan.typeMode,
+          inputMode: params.inputMode || 'auto',
+          ignoreFailsafe,
+        });
+      } else if (action === 'key_press') {
+        actionResult = await worker.call('key_press', {
+          combo: String(params.combo || ''),
+          repeat: Number(params.repeat || 1),
+          holdMs: Number(params.holdMs || 25),
+          inputMode: params.inputMode || 'auto',
+          ignoreFailsafe,
+        });
+      } else if (action === 'focus_window') {
+        actionResult = await worker.call('focus_window', {
+          hwnd: activeHwnd,
+          titleContains: activeHwnd ? undefined : targetTitle,
+        });
+        if (actionResult && actionResult.hwnd) activeHwnd = actionResult.hwnd;
+      } else if (action === 'manage_window') {
+        actionResult = await worker.call('manage_window', {
+          action: params.manageAction || params.action || 'focus',
+          hwnd: activeHwnd,
+          titleContains: activeHwnd ? undefined : targetTitle,
+          x: params.x,
+          y: params.y,
+          width: params.width,
+          height: params.height,
+          snap: params.snap,
+          monitorIndex: params.monitorIndex,
+        });
+        if (actionResult && actionResult.hwnd) activeHwnd = actionResult.hwnd;
+      } else {
+        throw new Error(`Unsupported desktop_act_and_verify action: ${action}`);
+      }
+      attemptLog.actionResult = actionResult;
+
+      // Wait & check guard before verifying
+      if (waitAfterMs > 0) {
+        await sleep(waitAfterMs);
+      }
+      const guardMid = await worker.call('guard_control', { action: 'status' });
+      if (guardMid.paused) {
+        abortedByPause = true;
+        pauseErrorMsg = `[PAUSED:${guardMid.pauseReason}] 已暂停，等你指令。原因: ${guardMid.pauseDetail}`;
+        attemptLog.phase = 'paused_during_wait';
+        attemptLog.ok = false;
+        attemptLog.error = pauseErrorMsg;
+        stuckAt = `attempt_${attempt}:paused`;
+        break;
+      }
+
+      // Verify
+      attemptLog.phase = 'verify';
+      const verification = await runPostVerification(verifyOpts, activeHwnd, targetTitle, diffSlot);
+      attemptLog.verification = verification;
+      lastVerification = verification;
+
+      if (verification.ok) {
+        attemptLog.ok = true;
+        finalStrategy = lastLocation ? `${plan.strategy}->${lastLocation.selectedSource}` : plan.strategy;
+        stuckAt = null;
+        break;
+      } else {
+        attemptLog.ok = false;
+        stuckAt = `attempt_${attempt}:verify_failed`;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      attemptLog.ok = false;
+      attemptLog.error = msg;
+      if (isPausedError(err)) {
+        abortedByPause = true;
+        pauseErrorMsg = msg;
+        stuckAt = `attempt_${attempt}:paused`;
+        break;
+      }
+      stuckAt = `attempt_${attempt}:${attemptLog.phase}_error`;
+    }
+  }
+
+  const succeeded = !abortedByPause && stuckAt === null && Boolean(lastVerification && lastVerification.ok);
+
+  if (succeeded) {
+    const payload = {
+      ok: true,
+      verified: true,
+      action,
+      attemptCount: attempts.length,
+      finalStrategy,
+      location: lastLocation,
+      verification: lastVerification,
+      attempts,
+    };
+    const content = [{ type: 'text', text: JSON.stringify(payload) }];
+    if (includeScreenshot) {
+      try {
+        const shotOpts = activeHwnd ? { window: { hwnd: activeHwnd } } : targetTitle ? { window: { titleContains: targetTitle } } : {};
+        const shot = await worker.call('screenshot', shotOpts);
+        content.push(...formatScreenshotContent(shot));
+      } catch {
+        // Non-fatal
+      }
+    }
+    return { content };
+  }
+
+  const { state: screenState, shot } = await captureScreenState(activeHwnd, targetTitle);
+  const failurePayload = {
+    ok: false,
+    verified: false,
+    paused: abortedByPause,
+    action,
+    stuckAt: stuckAt || 'unknown',
+    message: abortedByPause ? pauseErrorMsg : `Action '${action}' did not pass verification after ${attempts.length} attempt(s). Stopped at ${stuckAt}.`,
+    attemptCount: attempts.length,
+    attempts,
+    screenState,
+  };
+  const content = [{ type: 'text', text: JSON.stringify(failurePayload) }];
+  if (shot && includeScreenshot) {
+    content.push(...formatScreenshotContent(shot));
+  }
+  return { isError: true, content };
+}
+
 async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'desktop_screen_info': {
@@ -1165,6 +1911,22 @@ async function handleToolCall(name, args = {}) {
       const ms = Number.isFinite(raw) ? Math.max(0, Math.min(30000, Math.round(raw))) : 500;
       await sleep(ms);
       return { content: [{ type: 'text', text: JSON.stringify({ waitedMs: ms }) }] };
+    }
+    case 'desktop_ocr': {
+      const res = await worker.call('ocr', args, 45000);
+      return { content: [{ type: 'text', text: JSON.stringify(res) }] };
+    }
+    case 'desktop_locate_element': {
+      const timeoutMs = Math.max(DEFAULT_WORKER_TIMEOUT_MS, (Number(args.timeoutMs) || 4000) + 15000);
+      const res = await worker.call('locate_element', args, timeoutMs);
+      return { content: [{ type: 'text', text: JSON.stringify(res) }] };
+    }
+    case 'desktop_guard_control': {
+      const res = await worker.call('guard_control', args);
+      return { content: [{ type: 'text', text: JSON.stringify(res) }] };
+    }
+    case 'desktop_act_and_verify': {
+      return await runActAndVerify(args);
     }
     default:
       throw new Error(`Unknown tool: ${name}`);
